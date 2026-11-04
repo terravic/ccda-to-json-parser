@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ccda-to-json-parser"
 version = "1.0.0"
-description = "Production-grade HL7 C-CDA XML to structured JSON parser and AI Skill."
+description = "HL7 C-CDA XML to structured JSON parser and AI Skill."
 readme = "README.md"
 license = {text = "Apache-2.0"}
 authors = [
@@ -20,7 +20,7 @@ keywords = [
     "emr",
     "clinical-data",
     "json-parser",
-    "gemini-skill",
+    "ai-skill",
     "ai-agent"
 ]
 classifiers = [

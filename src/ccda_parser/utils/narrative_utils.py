@@ -12,7 +12,7 @@ from .xml_utils import find_all_descendants, find_children, get_attr, get_text
 def extract_narrative_text(text_el: Optional[ET.Element]) -> str:
     """
     Extracts clean, readable narrative text from a section's <text> element,
-    preserving paragraph and table structure in human-friendly text format.
+    preserving paragraph and table structure in plain text format.
     """
     if text_el is None:
         return ""
@@ -30,7 +30,7 @@ def extract_narrative_text(text_el: Optional[ET.Element]) -> str:
             for item in find_children(child, "item"):
                 item_text = get_text(item)
                 if item_text:
-                    lines.append(f"• {item_text}")
+                    lines.append(f"- {item_text}")
         elif tag in ("table",):
             table_str = table_to_string(child)
             if table_str:

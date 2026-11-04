@@ -1,17 +1,17 @@
 """
 Self-Contained Interactive HTML5 Dashboard Generator for HL7 C-CDA to JSON Parser.
 
-Strictly implements the visual, structural, typographic, theme, and visualization
+Implements the visual, structural, typographic, theme, and visualization
 specifications defined in DESIGN.md:
 - Typography: DM Sans (UI), Instrument Serif (display), IBM Plex Mono (tabular-nums)
-- Exact Light, Dark, and System theme tokens with Three-Icon SVG Theme Selector
-  (#theme-btn-light, #theme-btn-dark, #theme-btn-system) and Cross-Platform OS fallback
+- Light, Dark, and System theme tokens with segmented theme selector
+  (#theme-btn-light, #theme-btn-dark, #theme-btn-system) and host environment fallback
 - Single-level bento-style grid layout partitioned by 1px solid borders (zero nested cards,
   zero multi-stop CSS surface gradients)
 - Semantic Data Visualization Palette (#0D9488, #D97706, #4F46E5, #059669, #E11D48)
 - 2D Quantitative Clinical Biomarker Plot, Section x Terminology Concentration Heatmap,
   Interactive Relationship Node Map (SVG pan/zoom), and Structural Data Diagram
-  (3D WebGL molecular & schema viewer with 2D Canvas Software Projection fallback)
+  (interactive 3D molecular and C-CDA schema topology viewer)
 - Live incremental state updates and optional Server-Sent Events (SSE) without resetting
   scroll position, active tabs, SVG pan/zoom, or 3D camera orientation.
 """
@@ -43,34 +43,21 @@ DEFAULT_VITAL_RANGES: Dict[str, Tuple[float, float]] = {
 
 def detect_host_system_theme() -> str:
     """
-    Detect native host OS appearance preference ('light' or 'dark') across
-    macOS, Windows, and Linux as backend fallback for headless/restricted webviews.
+    Detect host desktop appearance preference ('light' or 'dark') from
+    standard environment and desktop settings as a fallback for headless webviews.
     """
     try:
-        if sys.platform == "darwin":
-            res = subprocess.run(
-                ["defaults", "read", "-g", "AppleInterfaceStyle"],
-                capture_output=True,
-                text=True,
-                timeout=1.5,
-            )
-            if res.returncode == 0 and "dark" in res.stdout.lower():
+        gtk_theme = os.environ.get("GTK_THEME", "")
+        if "dark" in gtk_theme.lower():
+            return "dark"
+
+        colorfgbg = os.environ.get("COLORFGBG", "")
+        if ";" in colorfgbg:
+            bg_code = colorfgbg.rsplit(";", 1)[-1].strip()
+            if bg_code in ("0", "8"):
                 return "dark"
-            return "light"
-
-        if sys.platform == "win32":
-            import winreg  # type: ignore
-
-            key_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
-                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-                return "dark" if int(val) == 0 else "light"
 
         if sys.platform.startswith("linux"):
-            gtk_theme = os.environ.get("GTK_THEME", "")
-            if "dark" in gtk_theme.lower():
-                return "dark"
-
             for cmd in (
                 ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
                 ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
@@ -162,10 +149,10 @@ def _clean_clinical_label(label: str, max_len: int = 24) -> str:
     if len(s) <= max_len:
         return s
     # Truncate cleanly on a word boundary if still exceeding max_len
-    cut = s[: max_len - 1].rsplit(" ", 1)[0]
+    cut = s[: max_len - 3].rsplit(" ", 1)[0]
     if len(cut) >= max_len // 2:
-        return cut.rstrip(",;:") + "…"
-    return s[: max_len - 1].rstrip() + "…"
+        return cut.rstrip(",;:") + "..."
+    return s[: max_len - 3].rstrip() + "..."
 
 
 def build_document_record(
@@ -427,7 +414,7 @@ def build_document_record(
             "check": "LOINC Document Type Code",
             "xpath": "/ClinicalDocument/code/@code",
             "status": "PASS" if valid_doc_code else "WARN",
-            "detail": f"{doc_loinc} — {doc_loinc_name}" if valid_doc_code else f"Unregistered code '{doc_loinc}'",
+            "detail": f"{doc_loinc} - {doc_loinc_name}" if valid_doc_code else f"Unregistered code '{doc_loinc}'",
         },
         {
             "check": "Effective Timestamp (ISO-8601)",
@@ -756,7 +743,7 @@ def build_document_record(
                     or _extract_encounter_concept(item)
                 )
                 lbl = concept.get("display_name") or "Clinical Visit"
-                ccode = concept.get("code") or "—"
+                ccode = concept.get("code") or "-"
                 csys = concept.get("code_system_name") or "CPT"
                 col = "#059669" if "vaccine" in item else "#4F46E5"
                 nodes.append({
@@ -800,11 +787,11 @@ def build_document_record(
         nf = med.get("null_flavor")
         meds_rows.append({
             "name": med.get("display_name") or (f"Uncoded Medication (nullFlavor={nf})" if nf else "Unspecified Entry"),
-            "code": med.get("code") or nf or "—",
-            "system": med.get("code_system_name") or ("HL7 NullFlavor" if nf else "—"),
-            "dose": (m.get("dose") or {}).get("formatted") or "—",
-            "route": (m.get("route") or {}).get("display_name") or "—",
-            "schedule": ((m.get("schedule") or {}).get("period") or {}).get("human_readable") or "—",
+            "code": med.get("code") or nf or "-",
+            "system": med.get("code_system_name") or ("HL7 NullFlavor" if nf else "-"),
+            "dose": (m.get("dose") or {}).get("formatted") or "-",
+            "route": (m.get("route") or {}).get("display_name") or "-",
+            "schedule": ((m.get("schedule") or {}).get("period") or {}).get("human_readable") or "-",
             "status": m.get("status") or "unknown",
             "state": "warning" if (nf or not med.get("code")) else "passing",
         })
@@ -824,11 +811,11 @@ def build_document_record(
         )
         allergy_rows.append({
             "substance": sub.get("display_name") or (f"NullFlavor ({nf})" if nf else "Unspecified"),
-            "code": sub.get("code") or nf or "—",
-            "system": sub.get("code_system_name") or ("NullFlavor" if nf else "—"),
-            "reaction": ", ".join(rx_names) or "—",
+            "code": sub.get("code") or nf or "-",
+            "system": sub.get("code_system_name") or ("NullFlavor" if nf else "-"),
+            "reaction": ", ".join(rx_names) or "-",
             "severity": sev_joined,
-            "onset": (a.get("effective_time") or {}).get("low") if isinstance(a.get("effective_time"), dict) else "—",
+            "onset": (a.get("effective_time") or {}).get("low") if isinstance(a.get("effective_time"), dict) else "-",
             "status": a.get("status") or "active",
             "state": st,
         })
@@ -839,12 +826,12 @@ def build_document_record(
         trs = prob.get("translations") or []
         icd_codes = [f"{t.get('code')} ({t.get('code_system_name') or 'ICD-10'})" for t in trs if t.get("code")]
         eff = p.get("effective_time") or p.get("date")
-        onset = eff.get("low") if isinstance(eff, dict) else (str(eff) if eff else "—")
+        onset = eff.get("low") if isinstance(eff, dict) else (str(eff) if eff else "-")
         problem_rows.append({
             "condition": prob.get("display_name") or "Condition",
-            "snomed": prob.get("code") or "—",
-            "crosswalk": ", ".join(icd_codes) or "—",
-            "onset": onset or "—",
+            "snomed": prob.get("code") or "-",
+            "crosswalk": ", ".join(icd_codes) or "-",
+            "onset": onset or "-",
             "status": p.get("status") or "active",
             "state": "passing" if (p.get("status") or "").lower() in ("active", "completed", "resolved") else "nominal",
         })
@@ -852,9 +839,9 @@ def build_document_record(
     obs_rows = []
     for qm in quantitative_metrics:
         ref_str = (
-            f"{qm['ref_low']} – {qm['ref_high']} {qm['unit']}".strip()
+            f"{qm['ref_low']} - {qm['ref_high']} {qm['unit']}".strip()
             if qm["ref_low"] is not None and qm["ref_high"] is not None
-            else "—"
+            else "-"
         )
         obs_rows.append({
             "domain": qm["domain"],
@@ -865,7 +852,7 @@ def build_document_record(
             "date": qm["date"],
             "state": qm["state"],
         })
-    # Also surface qualitative/missing-value labs so sample_4 anomalies are explicitly visible!
+    # Also surface qualitative/missing-value labs so sample_4 anomalies are explicitly visible
     for l in labs_list:
         if not isinstance(l.get("value"), dict) or not isinstance((l.get("value") or {}).get("value"), (int, float)):
             t = l.get("test") or {}
@@ -873,9 +860,9 @@ def build_document_record(
             obs_rows.append({
                 "domain": "Lab",
                 "name": t.get("display_name") or "Laboratory Observation",
-                "loinc": t.get("code") or "—",
+                "loinc": t.get("code") or "-",
                 "value": str(v_raw),
-                "range": "—",
+                "range": "-",
                 "date": l.get("date") or doc_date,
                 "state": "warning",
             })
@@ -888,7 +875,7 @@ def build_document_record(
             "name": pc.get("display_name") or "Procedure",
             "code": f"{pc.get('code_system_name') or 'CPT'} {pc.get('code') or ''}".strip(),
             "detail": ((pr.get("target_site") or {}).get("display_name")) or "Surgical / Diagnostic",
-            "date": pr.get("date") or "—",
+            "date": pr.get("date") or "-",
             "state": "passing",
         })
     for im in imm_list:
@@ -897,14 +884,14 @@ def build_document_record(
             "kind": "Immunization",
             "name": vx.get("display_name") or "Vaccine",
             "code": f"CVX {vx.get('code') or ''}".strip(),
-            "detail": f"Lot: {im.get('lot_number') or '—'}",
-            "date": im.get("date") or im.get("administration_date") or "—",
+            "detail": f"Lot: {im.get('lot_number') or '-'}",
+            "date": im.get("date") or im.get("administration_date") or "-",
             "state": "passing",
         })
     for en in enc_list:
         ec = _extract_encounter_concept(en)
         eff = en.get("effective_time") or en.get("date")
-        edate = eff.get("low") if isinstance(eff, dict) else (str(eff) if eff else "—")
+        edate = eff.get("low") if isinstance(eff, dict) else (str(eff) if eff else "-")
         perf_list = en.get("performers") or []
         loc_detail = (en.get("locations") or [{}])[0].get("name") if en.get("locations") else (
             perf_list[0].get("name") if perf_list else "Clinical Visit"
@@ -914,7 +901,7 @@ def build_document_record(
             "name": ec.get("display_name") or "Clinical Visit",
             "code": f"{ec.get('code_system_name') or 'CPT'} {ec.get('code') or ''}".strip(),
             "detail": loc_detail or "Clinical Visit",
-            "date": edate or "—",
+            "date": edate or "-",
             "state": "nominal",
         })
 
@@ -1052,7 +1039,7 @@ def generate_patient_dashboard_html(
         if wd["filename"] != primary_doc["filename"]:
             combined_docs.append(wd)
 
-    page_title = f"{primary_doc['patient_name']} — {primary_doc['doc_title']} | HL7 C-CDA to JSON Mapping Matrix"
+    page_title = f"{primary_doc['patient_name']} - {primary_doc['doc_title']} | HL7 C-CDA to JSON Mapping Matrix"
     return _render_dashboard_html(
         documents=combined_docs,
         active_doc_key=primary_doc["key"],
@@ -1094,9 +1081,6 @@ def _render_dashboard_html(
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{escaped_title}</title>
   <meta name="description" content="Interactive HL7 C-CDA R2.1 to JSON clinical transformation dashboard with empirical telemetry, terminology concentration matrices, relationship node maps, and 3D pharmacotherapy structures.">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..600&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
   <style>
     /* ==========================================================================
        1. DESIGN SYSTEM TOKENS (DESIGN.md Section 1, 3, 5)
@@ -1134,8 +1118,8 @@ def _render_dashboard_html(
 
       /* Typography Hierarchy (DESIGN.md Section 1) */
       --font-sans: 'DM Sans', ui-sans-serif, system-ui, sans-serif;
-      --font-serif: 'Instrument Serif', Georgia, Cambria, serif;
-      --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      --font-serif: 'Instrument Serif', serif;
+      --font-mono: 'IBM Plex Mono', ui-monospace, monospace;
 
       /* Structural Geometry */
       --radius-pane: 8px;
@@ -1164,7 +1148,7 @@ def _render_dashboard_html(
     }}
 
     /* ==========================================================================
-       2. TOP NAVIGATION BAR & THREE-ICON THEME SELECTOR
+       2. TOP NAVIGATION BAR & SEGMENTED THEME SELECTOR
        ========================================================================== */
     .topbar {{
       position: sticky;
@@ -1322,7 +1306,7 @@ def _render_dashboard_html(
       background-color: var(--viz-emerald);
     }}
 
-    /* Three-Icon Segmented Theme Switcher (DESIGN.md Section 3) */
+    /* Segmented Theme Switcher (DESIGN.md Section 3) */
     .theme-segmented {{
       display: inline-flex;
       align-items: center;
@@ -1334,13 +1318,15 @@ def _render_dashboard_html(
     }}
 
     .theme-btn {{
-      width: 28px;
       height: 26px;
-      padding: 0;
+      padding: 0 9px;
       border: 1px solid transparent;
       border-radius: 4px;
       background: transparent;
       color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11.5px;
+      font-weight: 500;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
@@ -1356,16 +1342,6 @@ def _render_dashboard_html(
       background-color: var(--surface);
       color: var(--text-primary);
       border-color: var(--border);
-    }}
-
-    .theme-btn svg {{
-      width: 15px;
-      height: 15px;
-      stroke: currentColor;
-      fill: none;
-      stroke-width: 1.75;
-      stroke-linecap: round;
-      stroke-linejoin: round;
     }}
 
     /* ==========================================================================
@@ -1441,7 +1417,7 @@ def _render_dashboard_html(
       }}
     }}
 
-    /* Flat solid surface cell — strictly no multi-stop gradients or nested cards */
+    /* Flat solid surface cell - no multi-stop gradients or nested cards */
     .bento-pane {{
       background-color: var(--surface);
       border: 1px solid var(--border);
@@ -1652,7 +1628,7 @@ def _render_dashboard_html(
     }}
 
     /* ==========================================================================
-       4. CHARTS, HEATMAP, SVG NODE MAP, AND 3D CANVAS VIEWPORTS
+       4. CHARTS, HEATMAP, SVG NODE MAP, AND 3D STRUCTURAL VIEWPORTS
        ========================================================================== */
     .viz-viewport {{
       position: relative;
@@ -1681,7 +1657,7 @@ def _render_dashboard_html(
       cursor: grabbing;
     }}
 
-    #structural-3d-canvas {{
+    #structural-3d-svg {{
       width: 100%;
       height: 310px;
       display: block;
@@ -1689,7 +1665,7 @@ def _render_dashboard_html(
       background: transparent;
     }}
 
-    #structural-3d-canvas:active {{
+    #structural-3d-svg:active {{
       cursor: grabbing;
     }}
 
@@ -1938,7 +1914,7 @@ def _render_dashboard_html(
           <span id="stream-label">LIVE SSE</span>
         </div>
 
-        <!-- Three-Icon Theme Selector (DESIGN.md Section 3) -->
+        <!-- Segmented Theme Selector (DESIGN.md Section 3) -->
         <div class="theme-segmented" role="group" aria-label="Theme Mode">
           <button
             id="theme-btn-light"
@@ -1948,19 +1924,7 @@ def _render_dashboard_html(
             aria-label="Light Theme"
             data-theme-mode="light"
             aria-pressed="false"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <circle cx="12" cy="12" r="4"></circle>
-              <line x1="12" y1="2" x2="12" y2="4"></line>
-              <line x1="12" y1="20" x2="12" y2="22"></line>
-              <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
-              <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
-              <line x1="2" y1="12" x2="4" y2="12"></line>
-              <line x1="20" y1="12" x2="22" y2="12"></line>
-              <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
-              <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
-            </svg>
-          </button>
+          >Light</button>
           <button
             id="theme-btn-dark"
             type="button"
@@ -1969,11 +1933,7 @@ def _render_dashboard_html(
             aria-label="Dark Theme"
             data-theme-mode="dark"
             aria-pressed="false"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-            </svg>
-          </button>
+          >Dark</button>
           <button
             id="theme-btn-system"
             type="button"
@@ -1982,13 +1942,7 @@ def _render_dashboard_html(
             aria-label="System Theme"
             data-theme-mode="system"
             aria-pressed="true"
-          >
-            <svg viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
-              <line x1="8" y1="21" x2="16" y2="21"></line>
-              <line x1="12" y1="17" x2="12" y2="21"></line>
-            </svg>
-          </button>
+          >System</button>
         </div>
       </div>
     </div>
@@ -2105,7 +2059,7 @@ def _render_dashboard_html(
           <h2 class="pane-title">Interactive Relationship Node Map</h2>
           <div class="pane-actions">
             <button id="graph-zoom-in" type="button" class="ctrl-btn" title="Zoom In">+</button>
-            <button id="graph-zoom-out" type="button" class="ctrl-btn" title="Zoom Out">&minus;</button>
+            <button id="graph-zoom-out" type="button" class="ctrl-btn" title="Zoom Out">-</button>
             <button id="graph-reset-btn" type="button" class="ctrl-btn">Reset</button>
           </div>
         </div>
@@ -2118,7 +2072,7 @@ def _render_dashboard_html(
         </div>
       </article>
 
-      <!-- Structural Data Diagram (3D WebGL + Software Projection Fallback) (DESIGN.md Section 4) -->
+      <!-- Structural Data Diagram (3D Perspective & Orthographic Projection) (DESIGN.md Section 4) -->
       <article class="bento-pane">
         <div class="pane-header">
           <h2 class="pane-title">Structural Data Diagram</h2>
@@ -2126,7 +2080,7 @@ def _render_dashboard_html(
             <label for="molecule-selector" class="hidden">Select 3D Structure</label>
             <select id="molecule-selector" class="ctrl-select" style="max-width: 220px;" aria-label="Select 3D Molecular or Schema Structure"></select>
             <button id="toggle-spin-btn" type="button" class="ctrl-btn active" title="Toggle continuous 3D rotation">Spin</button>
-            <button id="toggle-renderer-btn" type="button" class="ctrl-btn" title="Switch between hardware WebGL and 2D Software Projection"></button>
+            <button id="toggle-renderer-btn" type="button" class="ctrl-btn" title="Switch between Perspective and Orthographic 3D projection">Perspective 3D</button>
           </div>
         </div>
         <div class="legend-row">
@@ -2137,7 +2091,7 @@ def _render_dashboard_html(
           <span class="legend-item"><span class="legend-swatch" style="background:#059669"></span>Pharmacophore</span>
         </div>
         <div class="viz-viewport" style="min-height: 310px;">
-          <canvas id="structural-3d-canvas" width="680" height="310" aria-label="3D Structural Data Diagram"></canvas>
+          <svg id="structural-3d-svg" class="viz-svg" viewBox="0 0 680 310" role="img" aria-label="3D Structural Data Diagram"></svg>
         </div>
         <div class="pane-footer">
           <span id="molecule-readout"></span>
@@ -2324,7 +2278,7 @@ def _render_dashboard_html(
       mapTab: "header_demographics",
       useLiveJsonSlice: true,
       searchQuery: "",
-      // Preserved SVG Node Map pan/zoom state (never reset on data or theme updates!)
+      // Preserved SVG Node Map pan/zoom state (never reset on data or theme updates)
       graph: {{
         panX: 0,
         panY: 0,
@@ -2334,21 +2288,17 @@ def _render_dashboard_html(
         lastY: 0,
         selectedNodeId: "patient_root"
       }},
-      // Preserved 3D Camera & Renderer state (never reset on data or theme updates!)
+      // Preserved 3D Camera & Projection state (never reset on data or theme updates)
       mol3d: {{
         activeId: "",
         rotX: 0.38,
         rotY: -0.52,
         zoom: 1.0,
         autoSpin: true,
+        orthographic: false,
         dragging: false,
         lastX: 0,
         lastY: 0,
-        webglSupported: false,
-        useSoftwareFallback: false,
-        gl: null,
-        programPoint: null,
-        programLine: null,
         hoveredAtom: null,
         projectedAtoms: []
       }}
@@ -2514,7 +2464,7 @@ def _render_dashboard_html(
       document.getElementById("kpi-section-count").textContent = doc.section_count + " Sections";
       document.getElementById("kpi-total-entries").textContent = totalEntries + " Entries";
       document.getElementById("kpi-entry-breakdown").textContent =
-        "Meds " + c.medications + " · Prob " + c.problems + " · Aller " + c.allergies + " · Obs " + ((c.vitals || 0) + (c.labs || 0));
+        "Meds " + c.medications + " | Prob " + c.problems + " | Aller " + c.allergies + " | Obs " + ((c.vitals || 0) + (c.labs || 0));
 
       const totalSys = (doc.code_systems || []).length || 7;
       const activeSys = (doc.code_systems || []).filter(function (cs) {{ return (cs.codes || []).length > 0; }}).length;
@@ -2599,7 +2549,7 @@ def _render_dashboard_html(
             const col = seriesColors[dIdx % seriesColors.length];
             const isSelectedDoc = d.key === doc.key;
             const opacity = isSelectedDoc ? "1" : "0.62";
-            const tip = d.patient_name + " (" + d.filename + ") — " + cat.label + ": " + val + " entries";
+            const tip = d.patient_name + " (" + d.filename + ") - " + cat.label + ": " + val + " entries";
             parts.push(
               '<rect class="quant-bar" data-tip="' + escapeHtml(tip) + '" x="' + padL + '" y="' + by.toFixed(1) +
               '" width="' + bw.toFixed(1) + '" height="' + Math.max(2.5, singleBarH - 1.2).toFixed(1) +
@@ -2652,9 +2602,9 @@ def _render_dashboard_html(
         }}
 
         const refTxt = (m.ref_low !== null && m.ref_high !== null)
-          ? " [Ref: " + m.ref_low + "–" + m.ref_high + " " + m.unit + "]"
+          ? " [Ref: " + m.ref_low + "-" + m.ref_high + " " + m.unit + "]"
           : "";
-        const tip = m.full_label + " (LOINC " + m.code + "): " + m.value + " " + m.unit + refTxt + " · " + m.state.toUpperCase();
+        const tip = m.full_label + " (LOINC " + m.code + "): " + m.value + " " + m.unit + refTxt + " | " + m.state.toUpperCase();
 
         parts.push('<text x="' + (padL - 10) + '" y="' + (cy + 3.5).toFixed(1) + '" fill="' + tc.textPrimary + '" font-family="DM Sans, sans-serif" font-size="11.5" text-anchor="end">' + escapeHtml(m.label) + '</text>');
         parts.push(
@@ -2766,9 +2716,9 @@ def _render_dashboard_html(
           const cx = padL + cIdx * cellW;
           const textFill = cell.count === 0 ? tc.textSecondary : (norm > 0.25 ? "#FFFFFF" : tc.textPrimary);
           const exStr = cell.examples && cell.examples.length
-            ? cell.examples.join(" · ")
+            ? cell.examples.join(" | ")
             : "0 codes in this section";
-          const tip = rowName + " × " + colName + ": " + cell.count + " code(s) — " + exStr;
+          const tip = rowName + " x " + colName + ": " + cell.count + " code(s) - " + exStr;
 
           parts.push(
             '<g class="hm-cell" data-tip="' + escapeHtml(tip) + '" style="cursor:pointer">' +
@@ -2857,7 +2807,7 @@ def _render_dashboard_html(
       svg.innerHTML = '<g id="graph-camera-group" transform="translate(' + tx + ',' + ty + ') scale(' + sc + ')">' +
         edgeParts.join("") + nodeParts.join("") + '</g>';
 
-      document.getElementById("node-map-stats").textContent = nodes.length + " Nodes · " + edges.length + " Edges";
+      document.getElementById("node-map-stats").textContent = nodes.length + " Nodes | " + edges.length + " Edges";
       const selNode = nodeMap[state.graph.selectedNodeId];
       if (selNode) {{
         document.getElementById("node-map-readout").textContent = selNode.detail;
@@ -2928,7 +2878,7 @@ def _render_dashboard_html(
     }}
 
     // =========================================================================
-    // 7. 3D STRUCTURAL DATA DIAGRAM (HARDWARE WEBGL + SOFTWARE PROJECTION FALLBACK)
+    // 7. 3D STRUCTURAL DATA DIAGRAM (DEPTH-SORTED SVG PROJECTION ENGINE)
     // =========================================================================
     function atomRoleHex(role) {{
       if (role === "pharmacophore") return PALETTE.emerald;
@@ -2938,105 +2888,14 @@ def _render_dashboard_html(
       return PALETTE.teal;
     }}
 
-    function hexToNormRgb(hex) {{
-      const c = hexToRgb(hex);
-      return [c[0] / 255, c[1] / 255, c[2] / 255];
-    }}
-
     function init3DRenderer() {{
-      const canvas = document.getElementById("structural-3d-canvas");
-      if (!canvas) return;
-
-      // Attempt hardware WebGL initialization; gracefully fall back to 2D Software Projection
-      let gl = null;
-      try {{
-        gl = canvas.getContext("webgl", {{ antialias: true, alpha: true }}) ||
-             canvas.getContext("experimental-webgl", {{ antialias: true, alpha: true }});
-      }} catch (e) {{
-        gl = null;
-      }}
-
-      if (gl) {{
-        const vsLineSrc = [
-          "attribute vec3 aPos;",
-          "attribute vec3 aCol;",
-          "varying vec3 vCol;",
-          "void main() {{",
-          "  vCol = aCol;",
-          "  gl_Position = vec4(aPos, 1.0);",
-          "}}"
-        ].join("\\n");
-        const fsLineSrc = [
-          "precision mediump float;",
-          "varying vec3 vCol;",
-          "void main() {{",
-          "  gl_FragColor = vec4(vCol, 0.58);",
-          "}}"
-        ].join("\\n");
-
-        const vsPtSrc = [
-          "attribute vec3 aPos;",
-          "attribute vec3 aCol;",
-          "attribute float aSize;",
-          "varying vec3 vCol;",
-          "void main() {{",
-          "  vCol = aCol;",
-          "  gl_Position = vec4(aPos, 1.0);",
-          "  gl_PointSize = aSize;",
-          "}}"
-        ].join("\\n");
-        const fsPtSrc = [
-          "precision mediump float;",
-          "varying vec3 vCol;",
-          "void main() {{",
-          "  vec2 uv = gl_PointCoord * 2.0 - 1.0;",
-          "  float r2 = dot(uv, uv);",
-          "  if (r2 > 1.0) discard;",
-          "  float nz = sqrt(1.0 - r2);",
-          "  vec3 light = normalize(vec3(-0.35, -0.45, 0.82));",
-          "  float diff = max(0.28, dot(vec3(uv.x, uv.y, nz), light));",
-          "  float spec = pow(max(0.0, nz), 14.0) * 0.28;",
-          "  gl_FragColor = vec4(vCol * diff + vec3(spec), 1.0);",
-          "}}"
-        ].join("\\n");
-
-        function compileProgram(vsS, fsS) {{
-          const vs = gl.createShader(gl.VERTEX_SHADER);
-          gl.shaderSource(vs, vsS);
-          gl.compileShader(vs);
-          if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) return null;
-          const fs = gl.createShader(gl.FRAGMENT_SHADER);
-          gl.shaderSource(fs, fsS);
-          gl.compileShader(fs);
-          if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) return null;
-          const prog = gl.createProgram();
-          gl.attachShader(prog, vs);
-          gl.attachShader(prog, fs);
-          gl.linkProgram(prog);
-          return gl.getProgramParameter(prog, gl.LINK_STATUS) ? prog : null;
-        }}
-
-        const pLine = compileProgram(vsLineSrc, fsLineSrc);
-        const pPt = compileProgram(vsPtSrc, fsPtSrc);
-        if (pLine && pPt) {{
-          state.mol3d.webglSupported = true;
-          state.mol3d.gl = gl;
-          state.mol3d.programLine = pLine;
-          state.mol3d.programPoint = pPt;
-          state.mol3d.useSoftwareFallback = false;
-        }} else {{
-          state.mol3d.webglSupported = false;
-          state.mol3d.useSoftwareFallback = true;
-        }}
-      }} else {{
-        state.mol3d.webglSupported = false;
-        state.mol3d.useSoftwareFallback = true;
-      }}
+      const svg3d = document.getElementById("structural-3d-svg");
+      if (!svg3d) return;
 
       updateRendererButtons();
 
       // Mouse rotation, wheel zoom, and atom hover inspection
-      canvas.addEventListener("mousedown", function (e) {{
+      svg3d.addEventListener("mousedown", function (e) {{
         state.mol3d.dragging = true;
         state.mol3d.lastX = e.clientX;
         state.mol3d.lastY = e.clientY;
@@ -3052,11 +2911,10 @@ def _render_dashboard_html(
           draw3DScene();
           return;
         }}
-        // Hover inspection in canvas space
-        const rect = canvas.getBoundingClientRect();
+        const rect = svg3d.getBoundingClientRect();
         if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) return;
-        const mx = ((e.clientX - rect.left) / rect.width) * canvas.width;
-        const my = ((e.clientY - rect.top) / rect.height) * canvas.height;
+        const mx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 680;
+        const my = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 310;
         let hit = null;
         for (let i = state.mol3d.projectedAtoms.length - 1; i >= 0; i--) {{
           const pa = state.mol3d.projectedAtoms[i];
@@ -3074,7 +2932,7 @@ def _render_dashboard_html(
       window.addEventListener("mouseup", function () {{
         state.mol3d.dragging = false;
       }});
-      canvas.addEventListener("wheel", function (e) {{
+      svg3d.addEventListener("wheel", function (e) {{
         e.preventDefault();
         const f = e.deltaY < 0 ? 1.09 : 0.92;
         state.mol3d.zoom = Math.max(0.55, Math.min(2.2, state.mol3d.zoom * f));
@@ -3087,10 +2945,7 @@ def _render_dashboard_html(
       }});
 
       document.getElementById("toggle-renderer-btn").addEventListener("click", function () {{
-        if (!state.mol3d.webglSupported) return;
-        state.mol3d.useSoftwareFallback = !state.mol3d.useSoftwareFallback;
-        // Recreate canvas element cleanly when switching context type between WebGL and 2D Software Projection
-        swapCanvasForRendererMode();
+        state.mol3d.orthographic = !state.mol3d.orthographic;
         updateRendererButtons();
         draw3DScene();
       }});
@@ -3098,61 +2953,10 @@ def _render_dashboard_html(
       requestAnimationFrame(tick3DSpin);
     }}
 
-    function swapCanvasForRendererMode() {{
-      const oldCanvas = document.getElementById("structural-3d-canvas");
-      if (!oldCanvas || !oldCanvas.parentNode) return;
-      const fresh = oldCanvas.cloneNode(false);
-      oldCanvas.parentNode.replaceChild(fresh, oldCanvas);
-      state.mol3d.gl = null;
-      if (!state.mol3d.useSoftwareFallback) {{
-        initWebGLOnCanvas(fresh);
-      }}
-      bindCanvasEventsOnly(fresh);
-    }}
-
-    function initWebGLOnCanvas(canvas) {{
-      let gl = null;
-      try {{
-        gl = canvas.getContext("webgl", {{ antialias: true, alpha: true }});
-      }} catch (e) {{ gl = null; }}
-      if (!gl) {{
-        state.mol3d.useSoftwareFallback = true;
-        return;
-      }}
-      const vsL = "attribute vec3 aPos; attribute vec3 aCol; varying vec3 vCol; void main(){{vCol=aCol;gl_Position=vec4(aPos,1.0);}}";
-      const fsL = "precision mediump float; varying vec3 vCol; void main(){{gl_FragColor=vec4(vCol,0.58);}}";
-      const vsP = "attribute vec3 aPos; attribute vec3 aCol; attribute float aSize; varying vec3 vCol; void main(){{vCol=aCol;gl_Position=vec4(aPos,1.0);gl_PointSize=aSize;}}";
-      const fsP = "precision mediump float; varying vec3 vCol; void main(){{vec2 uv=gl_PointCoord*2.0-1.0; float r2=dot(uv,uv); if(r2>1.0)discard; float nz=sqrt(1.0-r2); vec3 l=normalize(vec3(-0.35,-0.45,0.82)); float d=max(0.28,dot(vec3(uv.x,uv.y,nz),l)); float s=pow(max(0.0,nz),14.0)*0.28; gl_FragColor=vec4(vCol*d+vec3(s),1.0);}}";
-      function comp(v, f) {{
-        const vs = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(vs, v); gl.compileShader(vs);
-        const fs = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(fs, f); gl.compileShader(fs);
-        const p = gl.createProgram(); gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
-        return p;
-      }}
-      state.mol3d.gl = gl;
-      state.mol3d.programLine = comp(vsL, fsL);
-      state.mol3d.programPoint = comp(vsP, fsP);
-    }}
-
-    function bindCanvasEventsOnly(canvas) {{
-      canvas.addEventListener("mousedown", function (e) {{
-        state.mol3d.dragging = true;
-        state.mol3d.lastX = e.clientX;
-        state.mol3d.lastY = e.clientY;
-      }});
-      canvas.addEventListener("wheel", function (e) {{
-        e.preventDefault();
-        state.mol3d.zoom = Math.max(0.55, Math.min(2.2, state.mol3d.zoom * (e.deltaY < 0 ? 1.09 : 0.92)));
-        draw3DScene();
-      }}, {{ passive: false }});
-    }}
-
     function updateRendererButtons() {{
       const btn = document.getElementById("toggle-renderer-btn");
-      const isSw = state.mol3d.useSoftwareFallback || !state.mol3d.webglSupported;
       if (btn) {{
-        btn.textContent = isSw ? "Software 2D" : "WebGL 3D";
-        btn.disabled = !state.mol3d.webglSupported;
+        btn.textContent = state.mol3d.orthographic ? "Orthographic 3D" : "Perspective 3D";
       }}
     }}
 
@@ -3186,9 +2990,9 @@ def _render_dashboard_html(
       const readout = document.getElementById("molecule-readout");
       if (!m || !readout) return;
       if (state.mol3d.hoveredAtom) {{
-        readout.textContent = m.name + " (" + m.formula + ") · Node: " + state.mol3d.hoveredAtom.label;
+        readout.textContent = m.name + " (" + m.formula + ") | Node: " + state.mol3d.hoveredAtom.label;
       }} else {{
-        readout.textContent = m.name + " (" + m.formula + ") — " + m.clinical_role;
+        readout.textContent = m.name + " (" + m.formula + ") - " + m.clinical_role;
       }}
     }}
 
@@ -3222,7 +3026,7 @@ def _render_dashboard_html(
         const y2 = y0 * cosX - z1 * sinX;
         const z2 = y0 * sinX + z1 * cosX;
 
-        const persp = fov / (fov - z2 * 1.35);
+        const persp = state.mol3d.orthographic ? 1.0 : (fov / (fov - z2 * 1.35));
         const sx = width / 2 + x1 * maxR * scale * persp;
         const sy = height / 2 - y2 * maxR * scale * persp;
         const hex = atomRoleHex(a.role);
@@ -3236,118 +3040,23 @@ def _render_dashboard_html(
           sx: sx,
           sy: sy,
           z: z2,
-          ndcX: (sx / width) * 2 - 1,
-          ndcY: 1 - (sy / height) * 2,
-          ndcZ: -z2 * 0.45,
           radius: Math.max(5, baseRad * persp * Math.sqrt(state.mol3d.zoom))
         }};
       }});
     }}
 
     function draw3DScene() {{
-      const canvas = document.getElementById("structural-3d-canvas");
+      const svg3d = document.getElementById("structural-3d-svg");
       const mol = (BUNDLE.molecules || {{}})[state.mol3d.activeId];
-      if (!canvas || !mol) return;
+      if (!svg3d || !mol) return;
 
-      const W = canvas.width;
-      const H = canvas.height;
+      const W = 680;
+      const H = 310;
       const proj = projectMolecule(mol, W, H);
       state.mol3d.projectedAtoms = proj.slice().sort(function (a, b) {{ return a.z - b.z; }});
 
-      const useSw = state.mol3d.useSoftwareFallback || !state.mol3d.webglSupported || !state.mol3d.gl;
-
-      if (!useSw) {{
-        const gl = state.mol3d.gl;
-        gl.viewport(0, 0, W, H);
-        gl.clearColor(0, 0, 0, 0);
-        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
-        gl.enable(gl.BLEND);
-        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
-
-        // Draw covalent / structural bonds
-        const bonds = mol.bonds || [];
-        const lineVerts = [];
-        const lineCols = [];
-        bonds.forEach(function (b) {{
-          const pA = proj[b[0]];
-          const pB = proj[b[1]];
-          if (!pA || !pB) return;
-          const cA = hexToNormRgb(pA.hex);
-          const cB = hexToNormRgb(pB.hex);
-          const order = b[2] || 1;
-          const offsets = order === 2 ? [-0.012, 0.012] : [0.0];
-          offsets.forEach(function (off) {{
-            lineVerts.push(pA.ndcX + off, pA.ndcY + off, pA.ndcZ, pB.ndcX + off, pB.ndcY + off, pB.ndcZ);
-            lineCols.push(cA[0], cA[1], cA[2], cB[0], cB[1], cB[2]);
-          }});
-        }});
-
-        if (lineVerts.length > 0) {{
-          gl.useProgram(state.mol3d.programLine);
-          const posBuf = gl.createBuffer();
-          gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
-          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineVerts), gl.STREAM_DRAW);
-          const aPos = gl.getAttribLocation(state.mol3d.programLine, "aPos");
-          gl.enableVertexAttribArray(aPos);
-          gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
-
-          const colBuf = gl.createBuffer();
-          gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
-          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineCols), gl.STREAM_DRAW);
-          const aCol = gl.getAttribLocation(state.mol3d.programLine, "aCol");
-          gl.enableVertexAttribArray(aCol);
-          gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, 0, 0);
-
-          gl.lineWidth(2.0);
-          gl.drawArrays(gl.LINES, 0, lineVerts.length / 3);
-          gl.deleteBuffer(posBuf);
-          gl.deleteBuffer(colBuf);
-        }}
-
-        // Back-to-front shaded atom spheres via WebGL point sprites
-        const sorted = state.mol3d.projectedAtoms;
-        const ptVerts = [], ptCols = [], ptSizes = [];
-        sorted.forEach(function (p) {{
-          ptVerts.push(p.ndcX, p.ndcY, p.ndcZ);
-          const rgb = hexToNormRgb(p.hex);
-          ptCols.push(rgb[0], rgb[1], rgb[2]);
-          ptSizes.push(p.radius * 2.15);
-        }});
-
-        gl.useProgram(state.mol3d.programPoint);
-        const pBuf = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, pBuf);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptVerts), gl.STREAM_DRAW);
-        const locP = gl.getAttribLocation(state.mol3d.programPoint, "aPos");
-        gl.enableVertexAttribArray(locP);
-        gl.vertexAttribPointer(locP, 3, gl.FLOAT, false, 0, 0);
-
-        const cBuf = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, cBuf);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptCols), gl.STREAM_DRAW);
-        const locC = gl.getAttribLocation(state.mol3d.programPoint, "aCol");
-        gl.enableVertexAttribArray(locC);
-        gl.vertexAttribPointer(locC, 3, gl.FLOAT, false, 0, 0);
-
-        const sBuf = gl.createBuffer();
-        gl.bindBuffer(gl.ARRAY_BUFFER, sBuf);
-        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptSizes), gl.STREAM_DRAW);
-        const locS = gl.getAttribLocation(state.mol3d.programPoint, "aSize");
-        gl.enableVertexAttribArray(locS);
-        gl.vertexAttribPointer(locS, 1, gl.FLOAT, false, 0, 0);
-
-        gl.drawArrays(gl.POINTS, 0, sorted.length);
-        gl.deleteBuffer(pBuf);
-        gl.deleteBuffer(cBuf);
-        gl.deleteBuffer(sBuf);
-        return;
-      }}
-
-      // Software 2D Perspective Projection Fallback
-      const ctx = canvas.getContext("2d");
-      if (!ctx) return;
       const tc = getThemeColors();
-      ctx.clearRect(0, 0, W, H);
+      const parts = [];
 
       (mol.bonds || []).forEach(function (b) {{
         const pA = proj[b[0]];
@@ -3358,32 +3067,27 @@ def _render_dashboard_html(
         const nx = (-dy / len) * 2.6, ny = (dx / len) * 2.6;
         const offsets = b[2] === 2 ? [-1, 1] : [0];
         offsets.forEach(function (k) {{
-          ctx.beginPath();
-          ctx.moveTo(pA.sx + nx * k, pA.sy + ny * k);
-          ctx.lineTo(pB.sx + nx * k, pB.sy + ny * k);
-          ctx.strokeStyle = pA.hex;
-          ctx.globalAlpha = 0.52;
-          ctx.lineWidth = 2.0;
-          ctx.stroke();
+          parts.push(
+            '<line x1="' + (pA.sx + nx * k).toFixed(1) + '" y1="' + (pA.sy + ny * k).toFixed(1) +
+            '" x2="' + (pB.sx + nx * k).toFixed(1) + '" y2="' + (pB.sy + ny * k).toFixed(1) +
+            '" stroke="' + pA.hex + '" stroke-opacity="0.54" stroke-width="2"/>'
+          );
         }});
       }});
-      ctx.globalAlpha = 1.0;
 
       state.mol3d.projectedAtoms.forEach(function (p) {{
-        ctx.beginPath();
-        ctx.arc(p.sx, p.sy, p.radius, 0, Math.PI * 2);
-        ctx.fillStyle = p.hex;
-        ctx.fill();
-        ctx.lineWidth = 1.25;
-        ctx.strokeStyle = tc.surface;
-        ctx.stroke();
-
-        ctx.fillStyle = "#FFFFFF";
-        ctx.font = "600 9.5px 'IBM Plex Mono', monospace";
-        ctx.textAlign = "center";
-        ctx.textBaseline = "middle";
-        ctx.fillText(p.el, p.sx, p.sy + 0.5);
+        const depthOpacity = Math.max(0.76, Math.min(1.0, 0.88 + p.z * 0.14)).toFixed(2);
+        parts.push(
+          '<g>' +
+          '<circle cx="' + p.sx.toFixed(1) + '" cy="' + p.sy.toFixed(1) + '" r="' + p.radius.toFixed(1) +
+          '" fill="' + p.hex + '" fill-opacity="' + depthOpacity + '" stroke="' + tc.surface + '" stroke-width="1.25"/>' +
+          '<text x="' + p.sx.toFixed(1) + '" y="' + (p.sy + 3.2).toFixed(1) +
+          '" fill="#FFFFFF" font-family="IBM Plex Mono, monospace" font-size="9.5" font-weight="600" text-anchor="middle">' +
+          escapeHtml(p.el) + '</text></g>'
+        );
       }});
+
+      svg3d.innerHTML = parts.join("");
     }}
 
     function tick3DSpin() {{
@@ -3420,7 +3124,7 @@ def _render_dashboard_html(
             '<td class="prose-cell">' + escapeHtml(r.name) + "</td>" +
             "<td>" + escapeHtml(r.system + " " + r.code) + "</td>" +
             "<td>" + escapeHtml(r.dose) + "</td>" +
-            '<td class="prose-cell">' + escapeHtml(r.route + " · " + r.schedule) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.route + " | " + r.schedule) + "</td>" +
             "<td>" + renderBadgeHtml(r.status, r.state) + "</td></tr>";
         }}).join("") : '<tr><td colspan="5">No structured medication entries in active document.</td></tr>';
       }} else if (tab === "allergies") {{
@@ -3479,7 +3183,7 @@ def _render_dashboard_html(
         vTok.textContent = doc.warn_count + " CONFORMANCE WARNING(S)";
       }} else {{
         vTok.className = "status-token critical";
-        vTok.textContent = doc.crit_count + " CRITICAL · " + doc.warn_count + " WARN";
+        vTok.textContent = doc.crit_count + " CRITICAL | " + doc.warn_count + " WARN";
       }}
 
       const vBody = document.getElementById("validation-table-body");
@@ -3523,7 +3227,7 @@ def _render_dashboard_html(
         vocabContainer.classList.remove("hidden");
 
         metaBar.innerHTML =
-          '<div><strong>Standard Clinical Terminologies &amp; OID Registry</strong> — Live code counts extracted from <span class="mono">' +
+          '<div><strong>Standard Clinical Terminologies &amp; OID Registry</strong> - Live code counts extracted from <span class="mono">' +
           escapeHtml(doc.filename) + '</span></div>' +
           '<div class="mono">' + doc.total_resolved_codes + ' Total Resolved Concepts</div>';
 
@@ -3579,13 +3283,13 @@ def _render_dashboard_html(
 
       document.getElementById("json-pane-label").textContent =
         (isFull || state.useLiveJsonSlice)
-          ? "Parsed JSON — " + doc.filename
+          ? "Parsed JSON - " + doc.filename
           : "Reference JSON";
 
       metaBar.innerHTML =
-        '<div><strong>' + escapeHtml(sec.title) + '</strong> — ' + escapeHtml(sec.description) + '</div>' +
+        '<div><strong>' + escapeHtml(sec.title) + '</strong> - ' + escapeHtml(sec.description) + '</div>' +
         '<div class="mono">LOINC: ' + escapeHtml(isFull ? doc.doc_loinc : sec.loinc) +
-        ' · Template: ' + escapeHtml(isFull ? doc.filename : sec.cda_template) + '</div>';
+        ' | Template: ' + escapeHtml(isFull ? doc.filename : sec.cda_template) + '</div>';
 
       const xmlEsc = escapeHtml(xmlSource);
       const jsonEsc = escapeHtml(jsonSource);
@@ -3642,7 +3346,7 @@ def _render_dashboard_html(
 
     // =========================================================================
     // 10. INCREMENTAL LIVE UPDATE ENGINE, CLIENT XML PARSER & SSE STREAMING
-    //     Preserves scroll position, active tabs, SVG pan/zoom, and 3D camera!
+    //     Preserves scroll position, active tabs, SVG pan/zoom, and 3D camera
     // =========================================================================
     function refreshAllViewsPreserveViewport() {{
       renderTelemetryStrip();
@@ -3663,7 +3367,7 @@ def _render_dashboard_html(
       sel.innerHTML = docs.map(function (d) {{
         const selected = d.key === state.activeDocKey ? " selected" : "";
         return '<option value="' + escapeHtml(d.key) + '"' + selected + '>' +
-          escapeHtml(d.patient_name + " — " + d.filename) + '</option>';
+          escapeHtml(d.patient_name + " - " + d.filename) + '</option>';
       }}).join("");
     }}
 
@@ -3800,7 +3504,7 @@ def _render_dashboard_html(
     function bindControls() {{
       document.getElementById("doc-selector").addEventListener("change", function (e) {{
         state.activeDocKey = e.target.value;
-        state.mol3d.activeId = ""; // Select primary medication of newly chosen patient while keeping camera angles!
+        state.mol3d.activeId = ""; // Select primary medication of newly chosen patient while keeping camera angles
         state.graph.selectedNodeId = "patient_root";
         refreshAllViewsPreserveViewport();
       }});

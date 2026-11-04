@@ -70,8 +70,8 @@ class TestNarrativeUtils(unittest.TestCase):
         el = ET.fromstring(xml_str)
         text = extract_narrative_text(el)
         self.assertIn("Patient presented with chest pain.", text)
-        self.assertIn("• Item 1", text)
-        self.assertIn("• Item 2", text)
+        self.assertIn("- Item 1", text)
+        self.assertIn("- Item 2", text)
 
     def test_parse_narrative_tables(self):
         xml_str = """
@@ -190,14 +190,15 @@ class TestVisualizer(unittest.TestCase):
         project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         html_out = generate_workspace_dashboard_html(project_root)
 
-        # Typography: Instrument Serif, DM Sans, IBM Plex Mono, tabular-nums; zero Tailwind CDN
+        # Typography: Instrument Serif, DM Sans, IBM Plex Mono, tabular-nums; self-contained offline assets
         self.assertIn("Instrument Serif", html_out)
         self.assertIn("DM Sans", html_out)
         self.assertIn("IBM Plex Mono", html_out)
         self.assertIn("tabular-nums", html_out)
-        self.assertNotIn("cdn.tailwindcss.com", html_out)
+        self.assertNotIn('<link rel="stylesheet"', html_out)
+        self.assertNotIn('<script src="http', html_out)
 
-        # Three-icon theme selector (Sun, Crescent Moon, Computer Monitor)
+        # Segmented theme selector (Light, Dark, System)
         self.assertIn('id="theme-btn-light"', html_out)
         self.assertIn('id="theme-btn-dark"', html_out)
         self.assertIn('id="theme-btn-system"', html_out)
@@ -213,7 +214,7 @@ class TestVisualizer(unittest.TestCase):
         ):
             self.assertIn(token, html_out)
 
-        # Semantic Visualization Palette & required interactive canvases (DESIGN.md Section 5)
+        # Semantic Visualization Palette & required interactive viewports (DESIGN.md Section 5)
         for accent in ("#0D9488", "#D97706", "#4F46E5", "#059669", "#E11D48"):
             self.assertIn(accent, html_out)
         self.assertIn("Interactive Relationship Node Map", html_out)

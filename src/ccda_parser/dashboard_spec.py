@@ -23,7 +23,7 @@ VOCABULARY_REGISTRY: List[Dict[str, str]] = [
         "category": "Clinical Findings",
         "color_role": "indigo",
         "hex": "#4F46E5",
-        "desc": "Systematized Nomenclature of Medicine—Clinical Terms for conditions, diagnoses, allergic reactions, severities, and anatomical sites.",
+        "desc": "Systematized Nomenclature of Medicine - Clinical Terms for conditions, diagnoses, allergic reactions, severities, and anatomical sites.",
     },
     {
         "key": "rxnorm",

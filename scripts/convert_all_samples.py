@@ -48,7 +48,7 @@ def main():
                 json.dump(parsed_data, f, indent=2, ensure_ascii=False, default=str)
 
             rel_json_path = os.path.relpath(json_path, base_dir)
-            print(f"✓ Successfully generated JSON: {rel_json_path}")
+            print(f"[OK] Generated JSON: {rel_json_path}")
 
             # Generate dashboard for sample 1
             if "sample_1" in sf:
@@ -56,15 +56,15 @@ def main():
                 dash_html = generate_patient_dashboard_html(parsed_data, raw_input=raw_xml, input_filename=sf)
                 with open(dash_path, "w", encoding="utf-8") as df:
                     df.write(dash_html)
-                print(f"✓ Successfully generated Dashboard: {os.path.relpath(dash_path, base_dir)}")
+                print(f"[OK] Generated Dashboard: {os.path.relpath(dash_path, base_dir)}")
 
             print_summary(parsed_data)
 
         except Exception as e:
-            print(f"✗ Failed to convert {sf}: {e}", file=sys.stderr)
+            print(f"[ERROR] Failed to convert {sf}: {e}", file=sys.stderr)
 
     rel_output_dir = os.path.relpath(output_dir, base_dir)
-    print("\nAll samples converted successfully!")
+    print("\nAll samples converted.")
     print(f"JSON outputs saved in: {rel_output_dir}")
 
 

@@ -1,5 +1,5 @@
 """
-End-to-end tests for all 3 sample C-CDA XML documents.
+End-to-end tests for synthetic sample C-CDA XML documents.
 """
 
 import json

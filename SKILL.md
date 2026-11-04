@@ -1,6 +1,6 @@
 ---
 name: ccda-to-json-parser
-description: Accepts HL7 C-CDA (Consolidated Clinical Document Architecture) XML files, parses all header metadata and clinical sections (Allergies, Medications, Problems, Vitals, Labs, Encounters, Procedures, Immunizations, Social History, Plan of Care), handles XML syntax variations (namespaces, null flavors, narrative references), and outputs structured, standardized JSON.
+description: Accepts HL7 C-CDA (Consolidated Clinical Document Architecture) XML files, parses header metadata and clinical sections (Allergies, Medications, Problems, Vitals, Labs, Encounters, Procedures, Immunizations, Social History, Plan of Care), resolves XML syntax variations (namespaces, null flavors, narrative references), and outputs structured, standardized JSON.
 author: clinical-data-engineering
 version: 1.0.0
 tags:
@@ -15,72 +15,73 @@ tags:
 
 # C-CDA to JSON Parser Skill
 
-This skill provides automated parsing and transformation of **HL7 C-CDA (Consolidated Clinical Document Architecture) R1.1 / R2.0 / R2.1 XML documents** into clean, standardized, developer-friendly **JSON format**.
+This skill provides automated parsing and transformation of **HL7 C-CDA (Consolidated Clinical Document Architecture) R1.1 / R2.0 / R2.1 XML documents** into structured, standardized **JSON**.
 
-It handles all document types—including **Continuity of Care Documents (CCD)**, **Discharge Summaries**, **Consultation & Referral Notes**, **Care Plans**, **Progress Notes**, and **History & Physical (H&P) Notes**—while robustly resolving XML namespaces, null flavors, narrative text references, and complex coded terminology (LOINC, SNOMED CT, RxNorm, ICD-10-CM, CPT-4, CVX).
+It processes common clinical document templates -- including **Continuity of Care Documents (CCD)**, **Discharge Summaries**, **Consultation and Referral Notes**, **Care Plans**, **Progress Notes**, and **History and Physical (H&P) Notes** -- while resolving XML namespaces, null flavors, narrative text references, and coded clinical terminology (LOINC, SNOMED CT, RxNorm, ICD-10-CM, CPT-4, CVX, UCUM).
 
 ---
 
 ## When to Use This Skill
 
-Use this skill whenever you need to:
-1. **Ingest and convert clinical XML files** (`.xml`, `.ccda`, `.cda`) into structured JSON for LLM summarization, downstream EHR analytics, FHIR pipeline ingestion, or database persistence.
+Use this skill to:
+1. **Ingest and convert clinical XML files** (`.xml`, `.ccda`, `.cda`) into structured JSON for automated summarization, Electronic Health Record (EHR) analytics, FHIR pipeline ingestion, or database storage.
 2. **Extract structured clinical domains**:
-   - **Patient Demographics** (Names, DOB, Administrative Gender, Race, Ethnicity, Address, Telecom, Guardians, MRN/IDs)
-   - **Allergies & Intolerances** (Substance, Reaction manifestations, Severity, Clinical Status, Onset)
+   - **Patient Demographics** (Names, Date of Birth, Administrative Gender, Race, Ethnicity, Addresses, Telecoms, Guardians, MRN/IDs)
+   - **Allergies and Intolerances** (Substance, Reaction manifestations, Severity, Clinical Status, Onset)
    - **Medications** (Medication names, RxNorm codes, Dosage, Route, Timing/Frequency intervals, Status, Indications, Instructions)
-   - **Problems & Conditions** (Problem description, SNOMED / ICD-10 codes, Status, Onset date, Age at onset)
-   - **Vital Signs** (Systolic/Diastolic BP, Heart Rate, Respiratory Rate, Body Temperature, SpO2, Height, Weight, BMI)
-   - **Diagnostic Results / Labs** (Lab Panels, Test Names, LOINC codes, Result values & units, Reference ranges, Interpretations)
+   - **Problems and Conditions** (Problem description, SNOMED CT / ICD-10-CM codes, Status, Onset date, Age at onset)
+   - **Vital Signs** (Systolic/Diastolic Blood Pressure, Heart Rate, Respiratory Rate, Body Temperature, SpO2, Height, Weight, BMI)
+   - **Diagnostic Results and Labs** (Lab Panels, Test Names, LOINC codes, Result values and units, Reference ranges, Interpretations)
    - **Immunizations** (Vaccines, CVX codes, Administration date, Lot numbers, Refusal reasons)
-   - **Encounters & Visits** (Encounter types, Dates, Providers, Locations, Encounter diagnoses)
-   - **Procedures** (Surgical/diagnostic procedures, CPT codes, Dates, Surgeons, Devices)
-   - **Social History** (Smoking status, Tobacco use, Alcohol, Social determinants)
-   - **Plan of Care / Hospital Course / Assessment & Plan / Discharge Instructions**
-3. **Normalize legacy HL7 timestamp formats** (`YYYYMMDDHHMMSS-ZZZZ`, `YYYYMMDD`) into standard ISO-8601 strings.
-4. **Generate clean clinical summaries or CSV table exports** from complex CDA XML files.
+   - **Encounters and Visits** (Encounter types, Dates, Providers, Locations, Encounter diagnoses)
+   - **Procedures** (Surgical and diagnostic procedures, CPT-4 / SNOMED CT codes, Dates, Performers, Target sites)
+   - **Social History** (Smoking status, Tobacco use, Alcohol intake, Social determinants)
+   - **Plan of Care, Hospital Course, Assessment and Plan, and Discharge Instructions**
+3. **Normalize HL7 timestamp formats** (`YYYYMMDDHHMMSS-ZZZZ`, `YYYYMMDD`) into standard ISO-8601 strings.
+4. **Generate clinical text summaries, CSV exports, or standalone HTML5 dashboards** from C-CDA XML files.
 
 ---
 
 ## Quick Execution Guide
 
 ### Option 1: Python CLI Command
-Run the bundled CLI tool directly from shell:
+Run the bundled CLI entry point from the project root directory:
 
 ```bash
-# Convert single file to formatted JSON
-python3 parse.py path/to/clinical_document.xml -o output.json --pretty
+# Convert a single file to formatted JSON
+python3 parse.py samples/sample_1_continuity_of_care_document.xml -o output.json --pretty
 
-# Batch convert an entire directory of XML files
-python3 parse.py ./samples/ -o ./json_output/ --pretty
+# Batch convert a directory of XML files
+python3 parse.py samples/ -o json_output/ --pretty
 
-# Output high-level clinical summary to console
-python3 parse.py path/to/clinical_document.xml --summary
+# Output clinical summary to standard output
+python3 parse.py samples/sample_1_continuity_of_care_document.xml --summary
 
 # Extract specific sections only
-python3 parse.py path/to/clinical_document.xml --sections allergies,medications,problems -o filtered.json
+python3 parse.py samples/sample_1_continuity_of_care_document.xml --sections allergies,medications,problems -o filtered.json
 
-# Export clinical tables to CSV format
-python3 parse.py path/to/clinical_document.xml --csv-export ./csv_tables/
+# Export clinical tables to CSV files
+python3 parse.py samples/sample_1_continuity_of_care_document.xml --csv-export csv_tables/
 
-# Generate an interactive HTML patient report dashboard (with dual Input XML & Output JSON viewers)
-python3 parse.py path/to/clinical_document.xml --html-report patient_dashboard.html
+# Generate a standalone HTML5 patient dashboard
+python3 parse.py samples/sample_1_continuity_of_care_document.xml --html-report docs/sample_1_patient_dashboard.html
 
-# Open or generate the C-CDA to JSON Mapping Matrix visual dashboard
+# Generate the C-CDA to JSON Mapping Matrix HTML5 dashboard
 python3 parse.py --mapping-dashboard docs/ccda_mapping_dashboard.html
 ```
 
 ### Option 2: Python Library API
-Use programmatically in scripts or agent tools:
+Import and invoke the parser directly in Python modules:
 
 ```python
 from ccda_parser import parse_ccda, parse_ccda_file
 
-# Parse directly from file path
+# Parse from a relative file path
 clinical_data = parse_ccda_file("samples/sample_1_continuity_of_care_document.xml")
 
 # Or parse raw XML string content
-xml_content = open("document.xml").read()
+with open("samples/sample_1_continuity_of_care_document.xml", "r", encoding="utf-8") as handle:
+    xml_content = handle.read()
 clinical_data = parse_ccda(xml_content)
 
 # Access patient demographics
@@ -99,7 +100,7 @@ print(clinical_data["summary"]["counts"])
 
 ## JSON Output Structure Specification
 
-The resulting JSON adheres to a clean, hierarchical schema:
+The output JSON follows a consistent hierarchical schema:
 
 ```json
 {
@@ -221,7 +222,7 @@ The resulting JSON adheres to a clean, hierarchical schema:
       "title": "Allergies, Adverse Reactions & Alerts",
       "code": {"code": "48765-2", "code_system_name": "LOINC", "display_name": "Allergies and adverse reactions Document"},
       "narrative": "...",
-      "tables": [...],
+      "tables": [],
       "entries": [
         {
           "substance": {
@@ -313,83 +314,76 @@ The resulting JSON adheres to a clean, hierarchical schema:
 
 ---
 
-## How It Handles XML Syntax Variations
+## XML Syntax Variation Handling
 
-1. **Namespaces**: Seamlessly strips or resolves default (`urn:hl7-org:v3`), extension (`urn:hl7-org:sdtc`), and prefix variations (`sdtc:`, `xsi:`, `voc:`, `v3:`).
-2. **Missing Coded Names**: When a code's `displayName` is omitted in the XML entry, the parser automatically:
-   - Resolves `<originalText><reference value="#refId"/></originalText>` from the section's narrative table/content.
-   - Fallbacks to internal OID dictionary mappings for known standard codes.
-3. **Null Flavors**: Properly handles HL7 null values (`UNK`, `NA`, `NI`, `ASKU`, `NASK`, `MSK`, `OTH`) without crashing or producing null pointer errors.
+1. **Namespaces**: Strips or resolves default (`urn:hl7-org:v3`), extension (`urn:hl7-org:sdtc`), and prefix variations (`sdtc:`, `xsi:`, `voc:`, `v3:`).
+2. **Missing Coded Display Names**: When a code's `displayName` attribute is omitted in the XML entry, the parser:
+   - Resolves `<originalText><reference value="#refId"/></originalText>` pointers against the section's narrative content and `ID` attributes.
+   - Falls back to internal OID and code lookup tables for standard clinical vocabularies.
+3. **Null Flavors**: Preserves HL7 `nullFlavor` attributes (`UNK`, `NA`, `NI`, `ASKU`, `NASK`, `MSK`, `OTH`) without raising runtime exceptions.
 4. **Data Types**: Parses physical quantities (`PQ`), coded descriptors (`CD`, `CE`, `CV`, `CS`), strings (`ST`), booleans (`BL`), intervals (`IVL_TS`, `IVL_PQ`), and periodic frequencies (`PIVL_TS`).
-5. **Custom / Unknown Sections**: Any unrecognized section in the C-CDA body is automatically captured via the `generic_section` parser, extracting its narrative text, HTML tables, and embedded clinical statements.
+5. **Unregistered Sections**: Captures unrecognized sections in the C-CDA body via the `generic_section` parser, extracting narrative text, HTML tables, and embedded clinical statements.
 
 ---
 
 ## Bundled Sample Files
 
-The skill repository includes 4 synthetic C-CDA XML files for testing standard parsing and error resilience:
+The repository includes 4 synthetic C-CDA XML files under `samples/` for testing standard parsing and error resilience:
 
-1. `samples/sample_1_continuity_of_care_document.xml`: Comprehensive outpatient Continuity of Care Document (CCD) for a patient with Type 2 Diabetes, Hypertension, Hyperlipidemia, active medications, allergies, labs (HbA1c, Lipids), vitals, immunizations, and care plan.
-2. `samples/sample_2_discharge_summary.xml`: Inpatient hospital discharge summary for a patient who underwent laparoscopic appendectomy, featuring hospital course narrative, admission/discharge diagnoses, discharge medications, post-op instructions, and allergies.
-3. `samples/sample_3_cardiology_referral_note.xml`: Specialist cardiology referral note with reason for referral, cardiovascular physical exam, vital signs, outpatient consultation billing encounter, and ordered diagnostics (Holter monitor, Echocardiogram).
-4. `samples/sample_4_non_conforming_ccda.xml`: Non-conforming test case with intentional C-CDA schema deviations (missing US Realm header templateId, malformed dates, unstructured patient name, non-numeric dosages, broken narrative references, and unmapped sections) used for testing validation error detection and parsing resilience.
-
----
+1. `samples/sample_1_continuity_of_care_document.xml`: Outpatient Continuity of Care Document (CCD) for a patient with Type 2 Diabetes, Hypertension, Hyperlipidemia, active medications, allergies, laboratory results (HbA1c, Lipid panel), vital signs, immunizations, and care plan.
+2. `samples/sample_2_discharge_summary.xml`: Inpatient hospital discharge summary following laparoscopic appendectomy, including hospital course narrative, admission and discharge diagnoses, discharge medications, post-operative instructions, and allergies.
+3. `samples/sample_3_cardiology_referral_note.xml`: Specialist cardiology referral note with reason for referral, cardiovascular physical exam, vital signs, outpatient consultation billing encounter, and diagnostic orders (Holter monitor, Echocardiogram).
+4. `samples/sample_4_non_conforming_ccda.xml`: Non-conforming test document containing schema deviations (missing US Realm header `templateId`, invalid timestamps, unstructured patient name, non-numeric dosages, unresolved narrative references, and custom unregistered sections) used to verify conformance checks and parser resilience.
 
 ---
 
-## Interactive Visual Dashboards
+## Interactive HTML5 Dashboards
 
-This skill includes full support for **interactive web dashboards** designed for modern web browsers and clinical data viewers.
+This skill generates standalone HTML5 dashboards aligned with `DESIGN.md`:
 
-### Runtime Architecture & Styling
-- **Self-Contained HTML5**: Dashboards render standalone HTML5 / CSS / JavaScript with no mandatory backend server needed.
-- **Allowed Styling Assets**: Tailwind CSS is loaded for responsive styling and high-contrast clinical dashboards:
-  ```html
-  <script src="https://cdn.tailwindcss.com"></script>
-  ```
-- **Theme Support & Light/Dark Mode**: High-contrast dark and light theme options with accessible contrast ratios.
+### Runtime Architecture
+- **Self-Contained Execution**: Dashboards embed all CSS custom properties, SVG vector graphics, JavaScript logic, and parsed clinical datasets in a single HTML file with no external stylesheet or script dependencies.
+- **Theme Modes**: Segmented `Light`, `Dark`, and `System` theme selector with `prefers-color-scheme` synchronization and `localStorage` state persistence.
+- **Incremental Updates**: Supports local XML/JSON file loading in the browser and optional live Server-Sent Events (SSE) streaming via `scripts/generate_mapping_dashboard.py --serve`.
 
----
+### Dashboard Outputs
 
-### Included Visual Dashboards
+#### 1. C-CDA to JSON Mapping Matrix Dashboard (`dashboard.html` and `docs/ccda_mapping_dashboard.html`)
+An interactive mapping and clinical telemetry workspace providing:
+- **Clinical Section Specifications**: XPath-to-JSON rules across Header/Demographics, Allergies, Medications, Problems, Vital Signs, Diagnostic Results, Immunizations, Encounters, Procedures, Social History, Plan of Care, and Generic Sections.
+- **Side-by-Side XML and JSON Code Panes**: Synchronized comparison between source HL7 C-CDA XML and normalized JSON output.
+- **Quantitative and Spatial Views**: Quantitative biomarker threshold plot, Section-by-Terminology concentration heatmap, interactive SVG relationship node map, and 3D molecular and schema topology diagram.
+- **Search and Terminology Matrix**: Live keyword filtering across XPath rules, JSON keys, LOINC codes, and the 7-system OID terminology registry.
 
-#### 1. C-CDA to JSON Mapping Matrix Dashboard (`docs/ccda_mapping_dashboard.html`)
-An interactive, enterprise-grade mapping explorer providing:
-- **12 Clinical Section Deep-Dives**: Header/Demographics, Allergies, Medications, Problems, Vitals, Results/Labs, Immunizations, Encounters, Procedures, Social History, Plan of Care, and Generic Narrative Sections.
-- **Side-by-Side Visual Transformation**: Real-time comparison between source HL7 C-CDA XML and target normalized JSON.
-- **Field-by-Field Conversion Rules**: XPath expressions, JSON target properties, HL7 data types (`PQ`, `CD`, `IVL_TS`, `ST`), standard vocabularies, and null flavor fallback strategies.
-- **Live Search & Filter**: Real-time keyword filtering across all XML paths, JSON fields, and LOINC codes.
-- **Terminology Matrix**: Integrated OID registry for LOINC, SNOMED CT, RxNorm, ICD-10-CM, CVX, CPT-4, and UCUM.
-- **Light/Dark Display Toggle**: Business-like, high-contrast, polished interface.
-
-To view or regenerate the Mapping Matrix Dashboard:
 ```bash
+python3 scripts/generate_mapping_dashboard.py dashboard.html
 python3 parse.py --mapping-dashboard docs/ccda_mapping_dashboard.html
 ```
 
-#### 2. Dynamic Patient Clinical Dashboard (`parse.py --html-report`)
-Transforms any parsed patient XML document into an executive interactive visual report with metric counters, clinical alerts, active medication cards, condition timelines, vital sign panels, dual input XML & output JSON viewers, and clinical domain tables:
+#### 2. Patient Clinical Dashboard (`parse.py --html-report`)
+Transforms a parsed patient XML document into a standalone HTML5 clinical report containing telemetry counters, conformance validation checks, provenance citations, quantitative biomarker charts, relationship node maps, clinical domain tables, and dual XML/JSON inspection panes:
+
 ```bash
-python3 parse.py samples/sample_1_continuity_of_care_document.xml --html-report patient_dashboard.html
+python3 parse.py samples/sample_1_continuity_of_care_document.xml --html-report docs/sample_1_patient_dashboard.html
 ```
 
 ---
 
-## Verification & Testing
+## Verification and Testing
 
-To verify the parser in your environment:
+Run the verification suite from the project root directory:
 
 ```bash
-# Run unit and end-to-end tests
+# Run unit and integration tests
 python3 -m unittest discover -s tests -p "test_*.py" -v
 
-# Run batch sample converter
+# Batch convert all sample XML files and generate sample HTML report
 python3 scripts/convert_all_samples.py
 
-# Validate C-CDA XML conformance
+# Validate C-CDA XML structural conformance
 python3 scripts/validate_ccda.py samples/sample_1_continuity_of_care_document.xml
 
-# Generate Mapping Matrix Dashboard
+# Generate standalone Mapping Matrix dashboards
+python3 scripts/generate_mapping_dashboard.py dashboard.html
 python3 scripts/generate_mapping_dashboard.py docs/ccda_mapping_dashboard.html
 ```

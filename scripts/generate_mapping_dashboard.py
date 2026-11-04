@@ -35,12 +35,12 @@ def generate_html_dashboard(output_file: str = "dashboard.html") -> str:
         os.makedirs(out_dir, exist_ok=True)
     with open(out_abs, "w", encoding="utf-8") as f:
         f.write(html_content)
-    return out_abs
+    return os.path.relpath(out_abs, PROJECT_ROOT)
 
 
 def serve_dashboard_sse(output_file: str, host: str = "127.0.0.1", port: int = 8765) -> None:
     """Serve dashboard.html over HTTP with live /events Server-Sent Events (SSE) refresh."""
-    out_abs = generate_html_dashboard(output_file)
+    out_rel = generate_html_dashboard(output_file)
     samples_dir = os.path.join(PROJECT_ROOT, "samples")
 
     def snapshot_mtimes() -> dict:
@@ -101,7 +101,7 @@ def serve_dashboard_sse(output_file: str, host: str = "127.0.0.1", port: int = 8
             self.send_error(404, "Not Found")
 
     server = ThreadingHTTPServer((host, port), DashboardSSEHandler)
-    print(f"Dashboard emitted to {out_abs}")
+    print(f"Dashboard emitted to {out_rel}")
     print(f"Serving live SSE dashboard at http://{host}:{port}/dashboard.html")
     try:
         server.serve_forever()

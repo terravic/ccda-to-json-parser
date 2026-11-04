@@ -1090,7 +1090,7 @@
       "template_ids": [
         "2.16.840.1.113883.10.20.22.2.2.1:2015-08-01"
       ],
-      "narrative": "Vaccine | Date | Status\n-----------------------\nInfluenza, seasonal, injectable | 2022-10-18 | Completed\nCOVID-19 mRNA Vaccine (Pfizer-BioNTech) | 2021-04-20 | Completed",
+      "narrative": "Vaccine | Date | Status\n-----------------------\nInfluenza, seasonal, injectable | 2022-10-18 | Completed\nSARS-CoV-2 (COVID-19) mRNA Vaccine | 2021-04-20 | Completed",
       "tables": [
         {
           "caption": null,
@@ -1106,7 +1106,7 @@
               "Status": "Completed"
             },
             {
-              "Vaccine": "COVID-19 mRNA Vaccine (Pfizer-BioNTech)",
+              "Vaccine": "SARS-CoV-2 (COVID-19) mRNA Vaccine",
               "Date": "2021-04-20",
               "Status": "Completed"
             }
@@ -1205,7 +1205,7 @@
       "template_ids": [
         "2.16.840.1.113883.10.20.22.2.10:2014-06-09"
       ],
-      "narrative": "• Diabetic dietary counseling and regular blood sugar log reviews.\n• Repeat HbA1c in 3 months (August 2023).\n• Follow-up in clinic in 6 months for comprehensive routine exam.",
+      "narrative": "- Diabetic dietary counseling and regular blood sugar log reviews.\n- Repeat HbA1c in 3 months (August 2023).\n- Follow-up in clinic in 6 months for comprehensive routine exam.",
       "tables": [],
       "entries": [],
       "section_type": "plan_of_care"
@@ -2040,7 +2040,7 @@
       "template_ids": [
         "2.16.840.1.113883.10.20.22.2.2.1:2015-08-01"
       ],
-      "narrative": "Vaccine | Date | Status\n-----------------------\nInfluenza, seasonal, injectable | 2022-10-18 | Completed\nCOVID-19 mRNA Vaccine (Pfizer-BioNTech) | 2021-04-20 | Completed",
+      "narrative": "Vaccine | Date | Status\n-----------------------\nInfluenza, seasonal, injectable | 2022-10-18 | Completed\nSARS-CoV-2 (COVID-19) mRNA Vaccine | 2021-04-20 | Completed",
       "tables": [
         {
           "caption": null,
@@ -2056,7 +2056,7 @@
               "Status": "Completed"
             },
             {
-              "Vaccine": "COVID-19 mRNA Vaccine (Pfizer-BioNTech)",
+              "Vaccine": "SARS-CoV-2 (COVID-19) mRNA Vaccine",
               "Date": "2021-04-20",
               "Status": "Completed"
             }
@@ -2155,7 +2155,7 @@
       "template_ids": [
         "2.16.840.1.113883.10.20.22.2.10:2014-06-09"
       ],
-      "narrative": "• Diabetic dietary counseling and regular blood sugar log reviews.\n• Repeat HbA1c in 3 months (August 2023).\n• Follow-up in clinic in 6 months for comprehensive routine exam.",
+      "narrative": "- Diabetic dietary counseling and regular blood sugar log reviews.\n- Repeat HbA1c in 3 months (August 2023).\n- Follow-up in clinic in 6 months for comprehensive routine exam.",
       "tables": [],
       "entries": [],
       "section_type": "plan_of_care"

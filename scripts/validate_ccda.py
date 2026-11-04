@@ -112,7 +112,7 @@ def main():
     print("\n" + "=" * 60)
     print(f" C-CDA VALIDATION REPORT: {args.file}")
     print("=" * 60)
-    print(f" Status: {'✓ VALID C-CDA' if res['valid'] else '✗ INVALID / ERRORS FOUND'}\n")
+    print(f" Status: {'VALID C-CDA' if res['valid'] else 'INVALID / ERRORS FOUND'}\n")
 
     if res["errors"]:
         print(" ERRORS:")

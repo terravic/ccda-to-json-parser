@@ -104,7 +104,8 @@ Examples:
         html_out = generate_workspace_dashboard_html()
         with open(out_dash, "w", encoding="utf-8") as f:
             f.write(html_out)
-        print(f"✓ C-CDA to JSON Mapping Matrix Dashboard generated at: {out_dash}")
+        display_dash = os.path.relpath(out_dash, os.getcwd())
+        print(f"[OK] C-CDA to JSON Mapping Matrix Dashboard generated at: {display_dash}")
         if not input_path:
             return 0
 
@@ -136,7 +137,7 @@ Examples:
                 out_file = os.path.join(out_dir, f"{base_name}.json")
                 with open(out_file, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=indent, ensure_ascii=False, default=str)
-                print(f"✓ Converted: {xml_file} -> {out_file}")
+                print(f"[OK] Converted: {xml_file} -> {out_file}")
 
                 # If html report directory requested
                 if args.html_report:
@@ -153,11 +154,11 @@ Examples:
                     report_file = os.path.join(out_dir, f"{base_name}_dashboard.html")
                     with open(report_file, "w", encoding="utf-8") as f:
                         f.write(report_html)
-                    print(f"✓ Visual Report: {report_file}")
+                    print(f"[OK] Visual Report: {report_file}")
             except Exception as e:
-                print(f"✗ Failed to convert {xml_file}: {e}", file=sys.stderr)
+                print(f"[ERROR] Failed to convert {xml_file}: {e}", file=sys.stderr)
 
-        print(f"\nSuccessfully processed {len(xml_files)} files into {out_dir}")
+        print(f"\nProcessed {len(xml_files)} files into {out_dir}")
         return 0
 
     elif os.path.isfile(input_path):
@@ -172,7 +173,7 @@ Examples:
 
             if args.csv_export:
                 export_to_csv(data, args.csv_export)
-                print(f"✓ Exported CSV tables to {args.csv_export}")
+                print(f"[OK] Exported CSV tables to {args.csv_export}")
 
             if args.html_report:
                 try:
@@ -188,7 +189,7 @@ Examples:
                 os.makedirs(os.path.dirname(os.path.abspath(args.html_report)), exist_ok=True)
                 with open(args.html_report, "w", encoding="utf-8") as f:
                     f.write(report_html)
-                print(f"✓ Visual Dashboard saved to {args.html_report}")
+                print(f"[OK] Visual Dashboard saved to {args.html_report}")
 
             json_str = json.dumps(data, indent=indent, ensure_ascii=False, default=str)
 
@@ -196,7 +197,7 @@ Examples:
                 os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
                 with open(args.output, "w", encoding="utf-8") as f:
                     f.write(json_str)
-                print(f"✓ JSON saved to {args.output}")
+                print(f"[OK] JSON saved to {args.output}")
             elif not args.summary and not args.html_report:
                 print(json_str)
 
@@ -227,7 +228,7 @@ def print_summary(data: Dict[str, Any]) -> None:
     print(" Clinical Data Counts:")
     counts = summary.get("counts", {})
     for k, v in counts.items():
-        print(f"   • {k.replace('_', ' ').capitalize():<18}: {v}")
+        print(f"   - {k.replace('_', ' ').capitalize():<18}: {v}")
     print("-" * 60)
     print(f" Available Sections: {', '.join(summary.get('available_sections', []))}")
     print("=" * 60 + "\n")
