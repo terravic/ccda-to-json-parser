@@ -1,17 +1,1020 @@
 """
-HTML Visualizer Generator for Parsed C-CDA JSON Documents.
-Renders an enterprise interactive dashboard based on ccda_mapping_dashboard.html,
-featuring full clinical section tabs (Header & Demographics, Allergies, Medications,
-Problems, Vitals, Results/Labs, Immunizations, Encounters & Procedures, Social History & Care Plan,
-Full Document XML & JSON), Side-by-Side XML/JSON Visual Transformation, Field Mapping Conversion Rules,
-and Terminology Matrix with live RxNorm, SNOMED CT, LOINC, CVX, UCUM, ICD-10, and CPT counts.
+Self-Contained Interactive HTML5 Dashboard Generator for HL7 C-CDA to JSON Parser.
+
+Strictly implements the visual, structural, typographic, theme, and visualization
+specifications defined in DESIGN.md:
+- Typography: DM Sans (UI), Instrument Serif (display), IBM Plex Mono (tabular-nums)
+- Exact Light, Dark, and System theme tokens with Three-Icon SVG Theme Selector
+  (#theme-btn-light, #theme-btn-dark, #theme-btn-system) and Cross-Platform OS fallback
+- Single-level bento-style grid layout partitioned by 1px solid borders (zero nested cards,
+  zero multi-stop CSS surface gradients)
+- Semantic Data Visualization Palette (#0D9488, #D97706, #4F46E5, #059669, #E11D48)
+- 2D Quantitative Clinical Biomarker Plot, Section x Terminology Concentration Heatmap,
+  Interactive Relationship Node Map (SVG pan/zoom), and Structural Data Diagram
+  (3D WebGL molecular & schema viewer with 2D Canvas Software Projection fallback)
+- Live incremental state updates and optional Server-Sent Events (SSE) without resetting
+  scroll position, active tabs, SVG pan/zoom, or 3D camera orientation.
 """
 
+import copy
 import html
 import json
 import os
 import re
-from typing import Any, Dict, List, Optional
+import subprocess
+import sys
+from typing import Any, Dict, List, Optional, Tuple
+
+from .dashboard_spec import MAPPING_SECTIONS, MOLECULAR_LIBRARY, VOCABULARY_REGISTRY
+from .parser import parse_ccda_file
+
+# Standard adult physiological reference intervals used when C-CDA Vital Signs omit <referenceRange>
+DEFAULT_VITAL_RANGES: Dict[str, Tuple[float, float]] = {
+    "8480-6": (90.0, 120.0),   # Systolic BP mm[Hg]
+    "8462-4": (60.0, 80.0),    # Diastolic BP mm[Hg]
+    "8867-4": (60.0, 100.0),   # Heart rate /min
+    "9279-1": (12.0, 20.0),    # Respiratory rate /min
+    "8310-5": (36.1, 37.2),    # Body temperature Cel (or 97-99 degF adjusted below)
+    "2708-6": (95.0, 100.0),   # Oxygen saturation %
+    "59408-5": (95.0, 100.0),  # SpO2 Pulse oximetry %
+    "39156-5": (18.5, 24.9),   # BMI kg/m2
+}
+
+
+def detect_host_system_theme() -> str:
+    """
+    Detect native host OS appearance preference ('light' or 'dark') across
+    macOS, Windows, and Linux as backend fallback for headless/restricted webviews.
+    """
+    try:
+        if sys.platform == "darwin":
+            res = subprocess.run(
+                ["defaults", "read", "-g", "AppleInterfaceStyle"],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+            )
+            if res.returncode == 0 and "dark" in res.stdout.lower():
+                return "dark"
+            return "light"
+
+        if sys.platform == "win32":
+            import winreg  # type: ignore
+
+            key_path = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+                val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+                return "dark" if int(val) == 0 else "light"
+
+        if sys.platform.startswith("linux"):
+            gtk_theme = os.environ.get("GTK_THEME", "")
+            if "dark" in gtk_theme.lower():
+                return "dark"
+
+            for cmd in (
+                ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+            ):
+                try:
+                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
+                    if res.returncode == 0 and "dark" in res.stdout.lower():
+                        return "dark"
+                except Exception:
+                    pass
+
+            kde_cfg = os.path.expanduser("~/.config/kdeglobals")
+            if os.path.exists(kde_cfg):
+                with open(kde_cfg, "r", encoding="utf-8", errors="ignore") as kf:
+                    for line in kf:
+                        if line.strip().startswith("ColorScheme=") and "dark" in line.lower():
+                            return "dark"
+    except Exception:
+        pass
+
+    return "light"
+
+
+def _dedup(items: List[str]) -> List[str]:
+    seen = set()
+    out = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            out.append(item)
+    return out
+
+
+def _is_iso_date_or_ts(val: Optional[str]) -> bool:
+    if not val or not isinstance(val, str):
+        return False
+    return bool(re.match(r"^\d{4}(-\d{2}(-\d{2}(T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:\d{2}|Z)?)?)?)?$", val.strip()))
+
+
+def _extract_problem_concept(p: Dict[str, Any]) -> Dict[str, Any]:
+    prob = p.get("problem")
+    if isinstance(prob, dict) and (prob.get("code") or prob.get("display_name")):
+        return prob
+    for rel in p.get("relationships") or []:
+        val = rel.get("value")
+        if isinstance(val, dict) and (val.get("code") or val.get("display_name")):
+            return val
+    return prob if isinstance(prob, dict) else {}
+
+
+def _extract_encounter_concept(en: Dict[str, Any]) -> Dict[str, Any]:
+    ec = en.get("encounter_type") or en.get("encounter")
+    return ec if isinstance(ec, dict) else {}
+
+
+def _format_mrn_badge(mrn: str) -> str:
+    m = (mrn or "").strip()
+    if not m or m.lower() == "unspecified":
+        return "ID Unspecified"
+    if m.upper().startswith("MRN"):
+        return m
+    return f"ID {m}"
+
+
+def _clean_clinical_label(label: str, max_len: int = 24) -> str:
+    s = re.sub(r"\s*\[.*?\]|\s+in\s+(Blood|Serum|Plasma|Arterial blood).*$", "", label or "").strip()
+    replacements = [
+        ("Systolic blood pressure", "Systolic BP"),
+        ("Diastolic blood pressure", "Diastolic BP"),
+        ("Body mass index (BMI)", "Body Mass Index"),
+        ("Natriuretic peptide.B prohormone N-Terminal", "NT-proBNP"),
+        ("Troponin T.cardiac", "Cardiac Troponin T"),
+        ("Hematocrit of Blood", "Hematocrit"),
+        ("Hemoglobin A1c/Hemoglobin.total", "Hemoglobin A1c"),
+        ("Sulfonamide Antibacterial", "Sulfonamides"),
+        ("Outpatient Consultation, moderate-high complexity", "Outpatient Consult"),
+        ("Electrocardiogram, routine ECG with at least 12 leads", "12-Lead ECG"),
+        ("External electrocardiographic recording", "Ambulatory ECG"),
+        ("Computed tomography, abdomen and pelvis", "CT Abdomen/Pelvis"),
+        ("Introduction of needle or intracatheter, vein", "IV Catheterization"),
+        ("Laparoscopy, abdomen, peritoneum, and omentum", "Diagnostic Laparoscopy"),
+        ("Influenza, seasonal, injectable, preservative free", "Influenza Vaccine"),
+        ("Influenza, injectable, Madin Darby Canine Kidney", "Influenza Vaccine"),
+    ]
+    for src, dst in replacements:
+        if s.lower().startswith(src.lower()):
+            s = dst
+            break
+    if len(s) <= max_len:
+        return s
+    # Truncate cleanly on a word boundary if still exceeding max_len
+    cut = s[: max_len - 1].rsplit(" ", 1)[0]
+    if len(cut) >= max_len // 2:
+        return cut.rstrip(",;:") + "…"
+    return s[: max_len - 1].rstrip() + "…"
+
+
+def build_document_record(
+    data: Dict[str, Any],
+    raw_xml: str,
+    filename: str,
+    doc_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Compute empirical clinical dataset, provenance citations, validation ledger,
+    Section x Vocabulary heatmap counts, quantitative biomarker series,
+    deterministic entity relationship graph, and active 3D molecular structures.
+    """
+    meta = data.get("document_meta") or {}
+    patient = data.get("patient") or {}
+    summary = data.get("summary") or {}
+    sections = data.get("sections") or {}
+
+    patient_name = (patient.get("name") or {}).get("full_name") or summary.get("patient_name") or "Unidentified Patient"
+    dob = patient.get("birth_time") or summary.get("date_of_birth") or "Unspecified"
+    gender = (patient.get("gender") or {}).get("display_name") or summary.get("gender") or "Unspecified"
+    doc_title = meta.get("title") or "Clinical Document"
+    doc_date = meta.get("effective_time") or "Unspecified"
+    doc_id_obj = meta.get("document_id") or {}
+    doc_id = doc_id_obj.get("extension") or doc_id_obj.get("root") or "Unspecified"
+    doc_type = meta.get("document_type") or {}
+    doc_loinc = doc_type.get("code") or "Unspecified"
+    doc_loinc_name = doc_type.get("display_name") or doc_title
+    template_ids = meta.get("template_ids") or []
+
+    patient_ids = patient.get("ids") or []
+    primary_mrn = "Unspecified"
+    for pid in patient_ids:
+        ext = pid.get("extension")
+        if ext:
+            primary_mrn = str(ext)
+            break
+
+    # Extract clinical section entries
+    allergies_list = (sections.get("allergies") or {}).get("entries") or []
+    meds_list = (
+        ((sections.get("medications") or {}).get("entries") or [])
+        + ((sections.get("discharge_medications") or {}).get("entries") or [])
+    )
+    problems_list = (
+        ((sections.get("problems") or {}).get("entries") or [])
+        + ((sections.get("discharge_diagnoses") or {}).get("entries") or [])
+    )
+
+    vitals_sec = sections.get("vital_signs") or {}
+    vitals_measurements = list(vitals_sec.get("measurements") or [])
+    if not vitals_measurements:
+        for panel in vitals_sec.get("panels") or []:
+            vitals_measurements.extend(panel.get("measurements") or [])
+
+    labs_sec = sections.get("results") or {}
+    labs_list = list(labs_sec.get("results") or [])
+    if not labs_list:
+        for panel in labs_sec.get("panels") or []:
+            labs_list.extend(panel.get("results") or [])
+
+    imm_list = (sections.get("immunizations") or {}).get("entries") or []
+    enc_list = (sections.get("encounters") or {}).get("entries") or []
+    proc_list = (sections.get("procedures") or {}).get("entries") or []
+    social_list = (sections.get("social_history") or {}).get("entries") or []
+
+    # 1. Section x Vocabulary Matrix (8 rows x 7 vocabularies)
+    heatmap_rows = [
+        "Header",
+        "Allergies",
+        "Medications",
+        "Problems",
+        "Vital Signs",
+        "Lab Results",
+        "Immunizations",
+        "Procedures & Visits",
+    ]
+    vocab_keys = ["loinc", "snomed", "rxnorm", "icd10", "cvx", "cpt", "ucum"]
+    matrix_codes: Dict[str, Dict[str, List[str]]] = {
+        r: {vk: [] for vk in vocab_keys} for r in heatmap_rows
+    }
+
+    def record_code(row_label: str, vkey: str, code_val: Optional[str], disp: Optional[str]) -> None:
+        if not code_val:
+            return
+        entry_str = f"{code_val} ({disp})" if disp else str(code_val)
+        matrix_codes[row_label][vkey].append(entry_str)
+
+    # Header codes
+    if doc_type.get("code") and doc_type.get("code") != "00000-0":
+        record_code("Header", "loinc", doc_type.get("code"), doc_type.get("display_name") or "Document Type")
+
+    # Allergies codes
+    null_flavor_events: List[str] = []
+    for a in allergies_list:
+        sub = a.get("substance") or {}
+        if sub.get("null_flavor"):
+            null_flavor_events.append(f"Allergy substance nullFlavor={sub.get('null_flavor')}")
+        sc = sub.get("code")
+        sname = sub.get("display_name") or "Substance"
+        cs = (sub.get("code_system_name") or "").upper()
+        if sc:
+            if "RXNORM" in cs or (not cs and str(sc).isdigit() and len(str(sc)) <= 7):
+                record_code("Allergies", "rxnorm", sc, sname)
+            else:
+                record_code("Allergies", "snomed", sc, sname)
+        atype = a.get("allergy_type") or {}
+        if atype.get("code"):
+            record_code("Allergies", "snomed", atype.get("code"), atype.get("display_name") or "Allergy Type")
+        sev_top = a.get("severity")
+        if isinstance(sev_top, dict) and sev_top.get("code"):
+            record_code("Allergies", "snomed", sev_top.get("code"), sev_top.get("display_name") or "Severity")
+        for rx in a.get("reactions") or []:
+            rc = (rx.get("reaction") or {}).get("code")
+            rn = (rx.get("reaction") or {}).get("display_name") or "Reaction"
+            if rc:
+                record_code("Allergies", "snomed", rc, rn)
+            sev = rx.get("severity") or {}
+            if sev.get("code"):
+                record_code("Allergies", "snomed", sev.get("code"), sev.get("display_name") or "Severity")
+
+    # Medications codes
+    for m in meds_list:
+        med = m.get("medication") or {}
+        if med.get("null_flavor"):
+            null_flavor_events.append(f"Medication code nullFlavor={med.get('null_flavor')}")
+        mc = med.get("code")
+        mname = med.get("display_name") or "Medication"
+        if mc:
+            record_code("Medications", "rxnorm", mc, mname)
+        dose = m.get("dose") or {}
+        if dose.get("value") is not None and not isinstance(dose.get("value"), (int, float)):
+            null_flavor_events.append(f"Non-numeric doseQuantity coerced safely: '{dose.get('formatted')}'")
+        if dose.get("unit"):
+            record_code("Medications", "ucum", str(dose.get("unit")), "Dose Unit")
+        ind = m.get("indication") or {}
+        if ind.get("code"):
+            record_code("Medications", "snomed", ind.get("code"), ind.get("display_name") or "Indication")
+
+    # Problems codes
+    for p in problems_list:
+        prob = _extract_problem_concept(p)
+        pc = prob.get("code")
+        pname = prob.get("display_name") or "Condition"
+        if pc:
+            record_code("Problems", "snomed", pc, pname)
+        for tr in prob.get("translations") or []:
+            tc = tr.get("code")
+            tname = tr.get("display_name") or "Diagnosis Crosswalk"
+            if tc:
+                record_code("Problems", "icd10", tc, tname)
+
+    # Vital Signs codes
+    for v in vitals_measurements:
+        vs = v.get("vital_sign") or {}
+        if not vs.get("code"):
+            null_flavor_events.append("Vital sign observation missing LOINC code")
+        else:
+            record_code("Vital Signs", "loinc", vs.get("code"), vs.get("display_name") or "Vital Sign")
+        val_obj = v.get("value") or {}
+        if val_obj.get("unit"):
+            record_code("Vital Signs", "ucum", str(val_obj.get("unit")), "Vital Unit")
+
+    # Lab Results codes
+    for l in labs_list:
+        test = l.get("test") or {}
+        if test.get("code"):
+            record_code("Lab Results", "loinc", test.get("code"), test.get("display_name") or "Lab Assay")
+        val_obj = l.get("value")
+        if not val_obj:
+            null_flavor_events.append(f"Lab result '{test.get('display_name') or 'Test'}' missing <value> element")
+        elif isinstance(val_obj, dict) and val_obj.get("unit"):
+            record_code("Lab Results", "ucum", str(val_obj.get("unit")), "Assay Unit")
+
+    # Immunizations codes
+    for imm in imm_list:
+        vax = imm.get("vaccine") or imm.get("medication") or {}
+        if vax.get("code"):
+            record_code("Immunizations", "cvx", vax.get("code"), vax.get("display_name") or "Vaccine")
+
+    # Procedures & Encounters codes
+    for pr in proc_list:
+        proc = pr.get("procedure") or {}
+        pcode = proc.get("code")
+        pname = proc.get("display_name") or "Procedure"
+        cs = (proc.get("code_system_name") or "").upper()
+        if pcode:
+            if "SNOMED" in cs:
+                record_code("Procedures & Visits", "snomed", pcode, pname)
+            else:
+                record_code("Procedures & Visits", "cpt", pcode, pname)
+        tsite = pr.get("target_site") or {}
+        if tsite.get("code"):
+            record_code("Procedures & Visits", "snomed", tsite.get("code"), tsite.get("display_name") or "Target Site")
+
+    for enc in enc_list:
+        ec = _extract_encounter_concept(enc)
+        if ec.get("code"):
+            record_code("Procedures & Visits", "cpt", ec.get("code"), ec.get("display_name") or "Encounter")
+
+    for sh in social_list:
+        obs = sh.get("observation") or {}
+        if obs.get("code"):
+            record_code("Header", "loinc", obs.get("code"), obs.get("display_name") or "Social Observation")
+        sval = sh.get("value") or {}
+        if isinstance(sval, dict) and sval.get("code"):
+            record_code("Problems", "snomed", sval.get("code"), sval.get("display_name") or "Social Finding")
+
+    # Global vocabulary list & Section x Vocabulary Heatmap Grid
+    global_vocab: Dict[str, List[str]] = {vk: [] for vk in vocab_keys}
+    heatmap_cells: List[List[Dict[str, Any]]] = []
+    for r_label in heatmap_rows:
+        row_cells = []
+        for vk in vocab_keys:
+            deduped = _dedup(matrix_codes[r_label][vk])
+            global_vocab[vk].extend(deduped)
+            row_cells.append({
+                "count": len(deduped),
+                "examples": deduped[:5],
+            })
+        heatmap_cells.append(row_cells)
+
+    code_systems_summary = []
+    total_resolved_codes = 0
+    for reg in VOCABULARY_REGISTRY:
+        vk = reg["key"]
+        codes = _dedup(global_vocab[vk])
+        total_resolved_codes += len(codes)
+        code_systems_summary.append({
+            "key": vk,
+            "name": reg["name"],
+            "oid": reg["oid"],
+            "category": reg["category"],
+            "color_role": reg["color_role"],
+            "hex": reg["hex"],
+            "desc": reg["desc"],
+            "codes": codes,
+        })
+
+    # 2. Structural Validation & Conformance Records
+    has_us_realm = any("2.16.840.1.113883.10.20.22.1.1" in t for t in template_ids)
+    valid_doc_code = bool(doc_loinc and doc_loinc not in ("Unspecified", "00000-0"))
+    valid_eff_time = _is_iso_date_or_ts(doc_date)
+    valid_dob = _is_iso_date_or_ts(dob)
+    valid_gender = bool((patient.get("gender") or {}).get("code") or (summary.get("gender") or "").strip())
+
+    validation_records = [
+        {
+            "check": "US Realm Header Template",
+            "xpath": "/ClinicalDocument/templateId[@root='2.16.840.1.113883.10.20.22.1.1']",
+            "status": "PASS" if has_us_realm else "WARN",
+            "detail": (
+                f"Verified ({', '.join(template_ids[:2])})"
+                if has_us_realm
+                else f"Non-standard template ({', '.join(template_ids) or 'None'})"
+            ),
+        },
+        {
+            "check": "LOINC Document Type Code",
+            "xpath": "/ClinicalDocument/code/@code",
+            "status": "PASS" if valid_doc_code else "WARN",
+            "detail": f"{doc_loinc} — {doc_loinc_name}" if valid_doc_code else f"Unregistered code '{doc_loinc}'",
+        },
+        {
+            "check": "Effective Timestamp (ISO-8601)",
+            "xpath": "/ClinicalDocument/effectiveTime/@value",
+            "status": "PASS" if valid_eff_time else "CRITICAL",
+            "detail": doc_date if valid_eff_time else f"Malformed HL7 TS preserved: {doc_date}",
+        },
+        {
+            "check": "Patient Identity & Birth Date",
+            "xpath": "/ClinicalDocument/recordTarget/patientRole/patient",
+            "status": "PASS" if (valid_dob and valid_gender) else "WARN",
+            "detail": f"{patient_name} | DOB: {dob} | Gender: {gender}",
+        },
+        {
+            "check": "NullFlavor & Coercion Guards",
+            "xpath": "//structuredBody/component/section/entry",
+            "status": "PASS" if len(null_flavor_events) == 0 else "WARN",
+            "detail": (
+                f"0 nullFlavor exceptions across {len(sections)} sections"
+                if len(null_flavor_events) == 0
+                else f"{len(null_flavor_events)} fallback(s): {'; '.join(null_flavor_events[:2])}"
+            ),
+        },
+    ]
+
+    warn_count = sum(1 for r in validation_records if r["status"] == "WARN")
+    crit_count = sum(1 for r in validation_records if r["status"] == "CRITICAL")
+    overall_conformance = "CRITICAL" if crit_count > 0 else ("WARN" if warn_count > 0 else "PASS")
+
+    # 3. Provenance Citations
+    provenance_records: List[Dict[str, str]] = [
+        {
+            "role": "Document Instance",
+            "actor": doc_title,
+            "identifier": f"{doc_id_obj.get('root', 'OID')} :: {doc_id}",
+            "timestamp": doc_date,
+            "xpath": "ClinicalDocument/id",
+        }
+    ]
+    for idx, auth in enumerate(meta.get("authors") or []):
+        person_name = ((auth.get("person") or {}).get("full_name")) or "Assigned Author"
+        org_name = ((auth.get("organization") or {}).get("name")) or ""
+        npi = "Unspecified"
+        for aid in auth.get("ids") or []:
+            if aid.get("extension"):
+                npi = f"NPI {aid.get('extension')}"
+                break
+        provenance_records.append({
+            "role": f"Author #{idx + 1}",
+            "actor": f"{person_name}" + (f" ({org_name})" if org_name else ""),
+            "identifier": npi,
+            "timestamp": auth.get("time") or doc_date,
+            "xpath": f"ClinicalDocument/author[{idx + 1}]/assignedAuthor",
+        })
+
+    cust = meta.get("custodian") or {}
+    if cust.get("name"):
+        cust_id = ((cust.get("ids") or [{}])[0]).get("root") or "Custodian OID"
+        provenance_records.append({
+            "role": "Legal Custodian",
+            "actor": cust.get("name", ""),
+            "identifier": cust_id,
+            "timestamp": doc_date,
+            "xpath": "ClinicalDocument/custodian/assignedCustodian",
+        })
+
+    enc_hdr = meta.get("encompassing_encounter") or {}
+    if enc_hdr.get("location_name") or enc_hdr.get("code"):
+        enc_time = (enc_hdr.get("effective_time") or {}).get("low") or doc_date
+        enc_ext = ((enc_hdr.get("ids") or [{}])[0]).get("extension") or (enc_hdr.get("code") or {}).get("code") or "ENC"
+        provenance_records.append({
+            "role": "Encompassing Encounter",
+            "actor": enc_hdr.get("location_name") or (enc_hdr.get("code") or {}).get("display_name") or "Clinical Facility",
+            "identifier": str(enc_ext),
+            "timestamp": enc_time,
+            "xpath": "ClinicalDocument/componentOf/encompassingEncounter",
+        })
+
+    # 4. Quantitative Biomarkers & Vital Signs Plot Data
+    quantitative_metrics: List[Dict[str, Any]] = []
+
+    def add_quant_item(
+        label: str,
+        code: str,
+        val_obj: Any,
+        interp_obj: Any,
+        ref_obj: Any,
+        date_str: Optional[str],
+        domain: str,
+    ) -> None:
+        if not isinstance(val_obj, dict):
+            return
+        raw_v = val_obj.get("value")
+        if not isinstance(raw_v, (int, float)):
+            return
+        num_v = float(raw_v)
+        unit = str(val_obj.get("unit") or "")
+
+        ref_low: Optional[float] = None
+        ref_high: Optional[float] = None
+        if isinstance(ref_obj, dict):
+            low_d = ref_obj.get("low")
+            high_d = ref_obj.get("high")
+            if isinstance(low_d, dict) and isinstance(low_d.get("value"), (int, float)):
+                ref_low = float(low_d["value"])
+            if isinstance(high_d, dict) and isinstance(high_d.get("value"), (int, float)):
+                ref_high = float(high_d["value"])
+
+        if ref_low is None and ref_high is None and code in DEFAULT_VITAL_RANGES:
+            lo, hi = DEFAULT_VITAL_RANGES[code]
+            if code == "8310-5" and ("degf" in unit.lower() or num_v > 50):
+                lo, hi = 97.0, 99.0
+            ref_low, ref_high = lo, hi
+
+        interp_code = ((interp_obj or {}).get("code") or "").upper() if isinstance(interp_obj, dict) else ""
+        state = "nominal"
+        if interp_code in ("H", "HH", "L", "LL", "A", "AA"):
+            state = "critical"
+        elif ref_high is not None and num_v > ref_high:
+            state = "critical" if num_v > ref_high * 1.08 else "warning"
+        elif ref_low is not None and num_v < ref_low:
+            state = "critical" if num_v < ref_low * 0.92 else "warning"
+        elif ref_high is not None:
+            state = "passing"
+
+        # Normalized ratio vs upper reference bound (100% = upper reference limit)
+        norm_pct = 72.0
+        if ref_high and ref_high > 0:
+            norm_pct = round(min(165.0, max(12.0, (num_v / ref_high) * 100.0)), 1)
+
+        short_label = _clean_clinical_label(label, max_len=24)
+
+        quantitative_metrics.append({
+            "label": short_label,
+            "full_label": label,
+            "code": code or "UNSPEC",
+            "domain": domain,
+            "value": num_v,
+            "unit": unit,
+            "ref_low": ref_low,
+            "ref_high": ref_high,
+            "state": state,
+            "norm_pct": norm_pct,
+            "date": date_str or doc_date,
+        })
+
+    for v in vitals_measurements:
+        vs = v.get("vital_sign") or {}
+        vname = vs.get("display_name") or "Vital Sign (Uncoded)"
+        vcode = vs.get("code") or ""
+        # Skip raw height/weight if many vitals exist so physiological ratios remain comparable, unless sparse
+        if vcode in ("8302-2", "29463-7") and len(vitals_measurements) > 5:
+            continue
+        add_quant_item(vname, vcode, v.get("value"), v.get("interpretation"), v.get("reference_range"), v.get("date"), "Vital")
+
+    for l in labs_list:
+        test = l.get("test") or {}
+        tname = test.get("display_name") or "Lab Assay"
+        tcode = test.get("code") or ""
+        add_quant_item(tname, tcode, l.get("value"), l.get("interpretation"), l.get("reference_range"), l.get("date"), "Lab")
+
+    # 5. Deterministic Clinical Relationship Graph (Nodes & Edges)
+    nodes: List[Dict[str, Any]] = []
+    edges: List[Dict[str, Any]] = []
+
+    nodes.append({
+        "id": "patient_root",
+        "label": patient_name,
+        "sublabel": _format_mrn_badge(primary_mrn),
+        "category": "patient",
+        "state": "nominal",
+        "color": "#0D9488",
+        "ring": 0,
+        "detail": f"{patient_name} | DOB: {dob} | Sex: {gender} | Source: {filename}",
+    })
+
+    domain_defs = [
+        ("hub_problems", "Problems", problems_list, "#4F46E5"),
+        ("hub_meds", "Medications", meds_list, "#0D9488"),
+        ("hub_allergies", "Allergies", allergies_list, "#E11D48" if allergies_list else "#0D9488"),
+        ("hub_vitals_labs", "Vitals & Labs", vitals_measurements + labs_list, "#059669"),
+        ("hub_procs_imm", "Procedures & Vaccines", proc_list + imm_list + enc_list, "#4F46E5"),
+    ]
+    active_hubs = [(hid, hlabel, hitems, hcol) for (hid, hlabel, hitems, hcol) in domain_defs if len(hitems) > 0]
+
+    import math
+
+    problem_node_by_code: Dict[str, str] = {}
+    for h_idx, (hid, hlabel, hitems, hcol) in enumerate(active_hubs):
+        angle = (2.0 * math.pi * h_idx / max(1, len(active_hubs))) - (math.pi / 2.0)
+        hx = round(155.0 * math.cos(angle), 1)
+        hy = round(130.0 * math.sin(angle), 1)
+        nodes.append({
+            "id": hid,
+            "label": hlabel,
+            "sublabel": f"{len(hitems)} item{'s' if len(hitems) != 1 else ''}",
+            "category": "section",
+            "state": "nominal",
+            "color": hcol,
+            "ring": 1,
+            "x": hx,
+            "y": hy,
+            "detail": f"{hlabel} ({len(hitems)} structured entries)",
+        })
+        edges.append({"source": "patient_root", "target": hid, "color": hcol, "kind": "HAS_SECTION"})
+
+        # Add up to 4 leaf nodes around each hub deterministically
+        subset = hitems[:4]
+        spread = min(1.05, 0.34 * max(1, len(subset) - 1))
+        for c_idx, item in enumerate(subset):
+            offset = 0.0 if len(subset) == 1 else (-spread / 2.0 + (spread * c_idx / (len(subset) - 1)))
+            c_angle = angle + offset
+            cx = round(295.0 * math.cos(c_angle), 1)
+            cy = round(242.0 * math.sin(c_angle), 1)
+            nid = f"{hid}_{c_idx}"
+
+            if hid == "hub_problems":
+                prob = _extract_problem_concept(item)
+                lbl = prob.get("display_name") or "Condition"
+                pcode = prob.get("code") or "Uncoded"
+                trs = prob.get("translations") or []
+                icd = trs[0].get("code") if trs else None
+                col = "#4F46E5"
+                if prob.get("code"):
+                    problem_node_by_code[str(prob["code"])] = nid
+                nodes.append({
+                    "id": nid,
+                    "label": _clean_clinical_label(lbl, max_len=24),
+                    "sublabel": f"ICD-10 {icd}" if icd else f"SNOMED {pcode}",
+                    "category": "problem",
+                    "state": "specialized",
+                    "color": col,
+                    "ring": 2,
+                    "x": cx,
+                    "y": cy,
+                    "detail": f"Condition: {lbl} | SNOMED: {pcode}" + (f" | ICD-10-CM: {icd}" if icd else ""),
+                })
+                edges.append({"source": hid, "target": nid, "color": col, "kind": "DIAGNOSIS"})
+
+            elif hid == "hub_meds":
+                med = item.get("medication") or {}
+                nf = med.get("null_flavor")
+                lbl = med.get("display_name") or (f"Uncoded ({nf})" if nf else "Medication Entry")
+                mcode = med.get("code") or nf or "N/A"
+                dose_fmt = (item.get("dose") or {}).get("formatted") or ""
+                col = "#D97706" if nf else "#0D9488"
+                nodes.append({
+                    "id": nid,
+                    "label": lbl.split(" ")[0][:20] if not nf else _clean_clinical_label(lbl, max_len=22),
+                    "sublabel": f"RxNorm {mcode}" if med.get("code") else f"nullFlavor {mcode}",
+                    "category": "medication",
+                    "state": "warning" if nf else "nominal",
+                    "color": col,
+                    "ring": 2,
+                    "x": cx,
+                    "y": cy,
+                    "detail": f"Medication: {lbl} | Dose: {dose_fmt or 'Unspecified'} | Code: {mcode}",
+                })
+                edges.append({"source": hid, "target": nid, "color": col, "kind": "PRESCRIBED"})
+                ind_code = str((item.get("indication") or {}).get("code") or "")
+                if ind_code and ind_code in problem_node_by_code:
+                    edges.append({
+                        "source": nid,
+                        "target": problem_node_by_code[ind_code],
+                        "color": "#059669",
+                        "kind": "INDICATED_FOR",
+                    })
+
+            elif hid == "hub_allergies":
+                sub = item.get("substance") or {}
+                nf = sub.get("null_flavor")
+                lbl = sub.get("display_name") or (f"nullFlavor {nf}" if nf else "Allergen")
+                rxs = item.get("reactions") or []
+                sev_txt = ""
+                rx_txt = ""
+                if rxs:
+                    rx_txt = ((rxs[0].get("reaction") or {}).get("display_name")) or ""
+                    sev_txt = ((rxs[0].get("severity") or {}).get("display_name")) or ""
+                col = "#E11D48" if "severe" in sev_txt.lower() or "anaphylaxis" in rx_txt.lower() else (
+                    "#D97706" if ("moderate" in sev_txt.lower() or nf) else "#0D9488"
+                )
+                nodes.append({
+                    "id": nid,
+                    "label": _clean_clinical_label(lbl, max_len=22),
+                    "sublabel": sev_txt or rx_txt or "Active Alert",
+                    "category": "allergy",
+                    "state": "critical" if col == "#E11D48" else "warning",
+                    "color": col,
+                    "ring": 2,
+                    "x": cx,
+                    "y": cy,
+                    "detail": f"Allergen: {lbl} | Reaction: {rx_txt or 'N/A'} | Severity: {sev_txt or 'Unspecified'}",
+                })
+                edges.append({"source": hid, "target": nid, "color": col, "kind": "INTOLERANCE"})
+
+            elif hid == "hub_vitals_labs":
+                # Prefer abnormal labs first if present in hitems
+                is_lab = "test" in item
+                concept = (item.get("test") if is_lab else item.get("vital_sign")) or {}
+                lbl = concept.get("display_name") or ("Lab Result" if is_lab else "Vital Sign")
+                val_d = item.get("value") or {}
+                v_fmt = val_d.get("formatted") if isinstance(val_d, dict) else "Missing Value"
+                interp = ((item.get("interpretation") or {}).get("code") or "").upper()
+                col = "#E11D48" if interp in ("H", "HH", "L", "LL", "A") else (
+                    "#D97706" if not val_d else "#059669"
+                )
+                nodes.append({
+                    "id": nid,
+                    "label": _clean_clinical_label(lbl, max_len=22),
+                    "sublabel": v_fmt or "null value",
+                    "category": "observation",
+                    "state": "critical" if col == "#E11D48" else ("warning" if col == "#D97706" else "passing"),
+                    "color": col,
+                    "ring": 2,
+                    "x": cx,
+                    "y": cy,
+                    "detail": f"{lbl} ({concept.get('code') or 'Uncoded'}): {v_fmt or 'No value'} [{interp or 'Nominal'}]",
+                })
+                edges.append({"source": hid, "target": nid, "color": col, "kind": "OBSERVED"})
+
+            elif hid == "hub_procs_imm":
+                concept = (
+                    item.get("procedure")
+                    or item.get("vaccine")
+                    or item.get("medication")
+                    or _extract_encounter_concept(item)
+                )
+                lbl = concept.get("display_name") or "Clinical Visit"
+                ccode = concept.get("code") or "—"
+                csys = concept.get("code_system_name") or "CPT"
+                col = "#059669" if "vaccine" in item else "#4F46E5"
+                nodes.append({
+                    "id": nid,
+                    "label": _clean_clinical_label(lbl, max_len=22),
+                    "sublabel": f"{csys} {ccode}",
+                    "category": "procedure",
+                    "state": "passing",
+                    "color": col,
+                    "ring": 2,
+                    "x": cx,
+                    "y": cy,
+                    "detail": f"{lbl} | {csys}: {ccode} | Date: {item.get('date') or doc_date}",
+                })
+                edges.append({"source": hid, "target": nid, "color": col, "kind": "PERFORMED"})
+
+    # Position root node at center (0, 0)
+    nodes[0]["x"] = 0.0
+    nodes[0]["y"] = 0.0
+
+    # 6. Active 3D Pharmacotherapy & Structural Molecules for this Document
+    rx_alias = {"259255": "617314"}  # Atorvastatin RxNorm variant -> canonical Atorvastatin 3D structure
+    matched_mol_ids: List[str] = []
+    for m in meds_list:
+        c = str(((m.get("medication") or {}).get("code")) or "")
+        mapped = rx_alias.get(c, c)
+        if mapped in MOLECULAR_LIBRARY and mapped not in matched_mol_ids:
+            matched_mol_ids.append(mapped)
+    for a in allergies_list:
+        c = str(((a.get("substance") or {}).get("code")) or "")
+        mapped = rx_alias.get(c, c)
+        if mapped in MOLECULAR_LIBRARY and mapped not in matched_mol_ids:
+            matched_mol_ids.append(mapped)
+    if "ccda_schema_topology" not in matched_mol_ids:
+        matched_mol_ids.append("ccda_schema_topology")
+
+    # 7. Structured Clinical Records Tables
+    meds_rows = []
+    for m in meds_list:
+        med = m.get("medication") or {}
+        nf = med.get("null_flavor")
+        meds_rows.append({
+            "name": med.get("display_name") or (f"Uncoded Medication (nullFlavor={nf})" if nf else "Unspecified Entry"),
+            "code": med.get("code") or nf or "—",
+            "system": med.get("code_system_name") or ("HL7 NullFlavor" if nf else "—"),
+            "dose": (m.get("dose") or {}).get("formatted") or "—",
+            "route": (m.get("route") or {}).get("display_name") or "—",
+            "schedule": ((m.get("schedule") or {}).get("period") or {}).get("human_readable") or "—",
+            "status": m.get("status") or "unknown",
+            "state": "warning" if (nf or not med.get("code")) else "passing",
+        })
+
+    allergy_rows = []
+    for a in allergies_list:
+        sub = a.get("substance") or {}
+        nf = sub.get("null_flavor")
+        rxs = a.get("reactions") or []
+        rx_names = [((r.get("reaction") or {}).get("display_name") or "") for r in rxs if (r.get("reaction") or {}).get("display_name")]
+        sev_names = [((r.get("severity") or {}).get("display_name") or "") for r in rxs if (r.get("severity") or {}).get("display_name")]
+        if not sev_names and isinstance(a.get("severity"), dict) and a["severity"].get("display_name"):
+            sev_names.append(a["severity"]["display_name"])
+        sev_joined = ", ".join(sev_names) or "Unspecified"
+        st = "critical" if ("severe" in sev_joined.lower() or any("anaphylaxis" in x.lower() for x in rx_names)) else (
+            "warning" if ("moderate" in sev_joined.lower() or nf) else "nominal"
+        )
+        allergy_rows.append({
+            "substance": sub.get("display_name") or (f"NullFlavor ({nf})" if nf else "Unspecified"),
+            "code": sub.get("code") or nf or "—",
+            "system": sub.get("code_system_name") or ("NullFlavor" if nf else "—"),
+            "reaction": ", ".join(rx_names) or "—",
+            "severity": sev_joined,
+            "onset": (a.get("effective_time") or {}).get("low") if isinstance(a.get("effective_time"), dict) else "—",
+            "status": a.get("status") or "active",
+            "state": st,
+        })
+
+    problem_rows = []
+    for p in problems_list:
+        prob = _extract_problem_concept(p)
+        trs = prob.get("translations") or []
+        icd_codes = [f"{t.get('code')} ({t.get('code_system_name') or 'ICD-10'})" for t in trs if t.get("code")]
+        eff = p.get("effective_time") or p.get("date")
+        onset = eff.get("low") if isinstance(eff, dict) else (str(eff) if eff else "—")
+        problem_rows.append({
+            "condition": prob.get("display_name") or "Condition",
+            "snomed": prob.get("code") or "—",
+            "crosswalk": ", ".join(icd_codes) or "—",
+            "onset": onset or "—",
+            "status": p.get("status") or "active",
+            "state": "passing" if (p.get("status") or "").lower() in ("active", "completed", "resolved") else "nominal",
+        })
+
+    obs_rows = []
+    for qm in quantitative_metrics:
+        ref_str = (
+            f"{qm['ref_low']} – {qm['ref_high']} {qm['unit']}".strip()
+            if qm["ref_low"] is not None and qm["ref_high"] is not None
+            else "—"
+        )
+        obs_rows.append({
+            "domain": qm["domain"],
+            "name": qm["full_label"],
+            "loinc": qm["code"],
+            "value": f"{qm['value']} {qm['unit']}".strip(),
+            "range": ref_str,
+            "date": qm["date"],
+            "state": qm["state"],
+        })
+    # Also surface qualitative/missing-value labs so sample_4 anomalies are explicitly visible!
+    for l in labs_list:
+        if not isinstance(l.get("value"), dict) or not isinstance((l.get("value") or {}).get("value"), (int, float)):
+            t = l.get("test") or {}
+            v_raw = (l.get("value") or {}).get("formatted") if isinstance(l.get("value"), dict) else "MISSING <value>"
+            obs_rows.append({
+                "domain": "Lab",
+                "name": t.get("display_name") or "Laboratory Observation",
+                "loinc": t.get("code") or "—",
+                "value": str(v_raw),
+                "range": "—",
+                "date": l.get("date") or doc_date,
+                "state": "warning",
+            })
+
+    proc_imm_rows = []
+    for pr in proc_list:
+        pc = pr.get("procedure") or {}
+        proc_imm_rows.append({
+            "kind": "Procedure",
+            "name": pc.get("display_name") or "Procedure",
+            "code": f"{pc.get('code_system_name') or 'CPT'} {pc.get('code') or ''}".strip(),
+            "detail": ((pr.get("target_site") or {}).get("display_name")) or "Surgical / Diagnostic",
+            "date": pr.get("date") or "—",
+            "state": "passing",
+        })
+    for im in imm_list:
+        vx = im.get("vaccine") or im.get("medication") or {}
+        proc_imm_rows.append({
+            "kind": "Immunization",
+            "name": vx.get("display_name") or "Vaccine",
+            "code": f"CVX {vx.get('code') or ''}".strip(),
+            "detail": f"Lot: {im.get('lot_number') or '—'}",
+            "date": im.get("date") or im.get("administration_date") or "—",
+            "state": "passing",
+        })
+    for en in enc_list:
+        ec = _extract_encounter_concept(en)
+        eff = en.get("effective_time") or en.get("date")
+        edate = eff.get("low") if isinstance(eff, dict) else (str(eff) if eff else "—")
+        perf_list = en.get("performers") or []
+        loc_detail = (en.get("locations") or [{}])[0].get("name") if en.get("locations") else (
+            perf_list[0].get("name") if perf_list else "Clinical Visit"
+        )
+        proc_imm_rows.append({
+            "kind": "Encounter",
+            "name": ec.get("display_name") or "Clinical Visit",
+            "code": f"{ec.get('code_system_name') or 'CPT'} {ec.get('code') or ''}".strip(),
+            "detail": loc_detail or "Clinical Visit",
+            "date": edate or "—",
+            "state": "nominal",
+        })
+
+    compact_parsed = {k: v for k, v in data.items() if k != "all_sections"}
+
+    return {
+        "key": doc_key or filename,
+        "filename": filename,
+        "doc_title": doc_title,
+        "doc_loinc": doc_loinc,
+        "doc_loinc_name": doc_loinc_name,
+        "doc_id": doc_id,
+        "doc_date": doc_date,
+        "patient_name": patient_name,
+        "dob": dob,
+        "gender": gender,
+        "mrn": primary_mrn,
+        "conformance": overall_conformance,
+        "warn_count": warn_count,
+        "crit_count": crit_count,
+        "null_flavor_count": len(null_flavor_events),
+        "section_count": len(sections),
+        "total_resolved_codes": total_resolved_codes,
+        "counts": {
+            "allergies": len(allergies_list),
+            "medications": len(meds_list),
+            "problems": len(problems_list),
+            "vitals": len(vitals_measurements),
+            "labs": len(labs_list),
+            "procedures": len(proc_list),
+            "immunizations": len(imm_list),
+            "encounters": len(enc_list),
+        },
+        "code_systems": code_systems_summary,
+        "heatmap": {
+            "rows": heatmap_rows,
+            "cols": [r["name"] for r in VOCABULARY_REGISTRY],
+            "cells": heatmap_cells,
+        },
+        "validation_records": validation_records,
+        "provenance_records": provenance_records,
+        "quantitative_metrics": quantitative_metrics,
+        "relationship_graph": {
+            "nodes": nodes,
+            "edges": edges,
+        },
+        "active_molecules": matched_mol_ids,
+        "clinical_tables": {
+            "medications": meds_rows,
+            "allergies": allergy_rows,
+            "problems": problem_rows,
+            "observations": obs_rows,
+            "activities": proc_imm_rows,
+        },
+        "raw_xml": raw_xml,
+        "parsed_data": compact_parsed,
+    }
+
+
+def _collect_workspace_documents(project_root: str) -> List[Dict[str, Any]]:
+    samples_dir = os.path.join(project_root, "samples")
+    docs: List[Dict[str, Any]] = []
+    if not os.path.isdir(samples_dir):
+        return docs
+
+    for fname in sorted(os.listdir(samples_dir)):
+        if not fname.lower().endswith(".xml"):
+            continue
+        fpath = os.path.join(samples_dir, fname)
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="replace") as xf:
+                raw_xml = xf.read()
+            parsed = parse_ccda_file(fpath, strict=False)
+            docs.append(build_document_record(parsed, raw_xml, fname, doc_key=fname))
+        except Exception:
+            continue
+    return docs
+
+
+def generate_workspace_dashboard_html(project_root: Optional[str] = None) -> str:
+    """
+    Build the standalone self-contained dashboard.html populated with all empirical
+    C-CDA workspace documents, validation records, provenance citations, and 3D structures.
+    """
+    if not project_root:
+        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    docs = _collect_workspace_documents(project_root)
+    if not docs:
+        fallback_data = {
+            "document_meta": {"title": "Continuity of Care Document"},
+            "patient": {"name": {"full_name": "Workspace Patient"}},
+            "sections": {},
+        }
+        docs = [build_document_record(fallback_data, "<ClinicalDocument/>", "clinical_document.xml")]
+
+    return _render_dashboard_html(
+        documents=docs,
+        active_doc_key=docs[0]["key"],
+        page_title="HL7 C-CDA to JSON Mapping Matrix & Clinical Telemetry Dashboard",
+    )
 
 
 def generate_patient_dashboard_html(
@@ -21,311 +1024,2904 @@ def generate_patient_dashboard_html(
     input_filename: Optional[str] = None,
 ) -> str:
     """
-    Generate a self-contained, interactive HTML dashboard based on ccda_mapping_dashboard.html.
-    Provides complete section-by-section exploration, live side-by-side XML & JSON workspace,
-    field-by-field conversion rules table, and real-time Terminology Matrix with code counts.
+    Generate a self-contained DESIGN.md-compliant HTML5 dashboard for a specific parsed C-CDA document,
+    while also attaching empirical workspace comparison records when available.
     """
-    meta = data.get("document_meta", {})
-    patient = data.get("patient", {})
-    summary = data.get("summary", {})
-    sections = data.get("sections", {})
-
-    patient_name = (patient.get("name") or {}).get("full_name", summary.get("patient_name", "Unknown Patient"))
-    dob = patient.get("birth_time", summary.get("date_of_birth", "N/A"))
-    gender = (patient.get("gender") or {}).get("display_name", summary.get("gender", "N/A"))
-    doc_title = meta.get("title", "Continuity of Care Document (CCD)")
-    doc_date = meta.get("effective_time", "N/A")
-    doc_id = (meta.get("document_id") or {}).get("extension", "N/A")
-
+    project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     if not raw_input:
-        sample_path = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-            "samples",
-            "sample_1_continuity_of_care_document.xml",
-        )
+        sample_path = os.path.join(project_root, "samples", "sample_1_continuity_of_care_document.xml")
         if os.path.exists(sample_path):
             try:
                 with open(sample_path, "r", encoding="utf-8", errors="replace") as f:
                     raw_input = f.read()
                 input_filename = input_filename or "sample_1_continuity_of_care_document.xml"
             except Exception:
-                raw_input = "<!-- Source C-CDA XML content not directly provided during generation. -->"
+                raw_input = "<ClinicalDocument/>"
         else:
-            raw_input = "<!-- Source C-CDA XML content not directly provided during generation. -->"
+            raw_input = "<ClinicalDocument/>"
 
     if not input_filename:
         input_filename = "clinical_document.xml"
 
-    json_payload = json.dumps(data, indent=2, ensure_ascii=False, default=str)
+    primary_doc = build_document_record(data, raw_input, input_filename, doc_key=input_filename)
+    workspace_docs = _collect_workspace_documents(project_root)
 
-    # Allergies
-    allergies_list = sections.get("allergies", {}).get("entries", [])
-    # Medications
-    meds_list = sections.get("medications", {}).get("entries", [])
-    # Problems
-    problems_list = sections.get("problems", {}).get("entries", [])
-    # Vitals
-    vitals_panels = sections.get("vital_signs", {}).get("panels", [])
-    # Labs
-    labs_list = sections.get("results", {}).get("results", [])
-    # Immunizations
-    imm_list = sections.get("immunizations", {}).get("entries", [])
-    # Encounters
-    enc_list = sections.get("encounters", {}).get("entries", [])
-    # Procedures
-    proc_list = sections.get("procedures", {}).get("entries", [])
-    # Social History
-    social_entries = sections.get("social_history", {}).get("entries", [])
+    # Place primary_doc first and include other distinct workspace documents for cohort comparison
+    combined_docs = [primary_doc]
+    for wd in workspace_docs:
+        if wd["filename"] != primary_doc["filename"]:
+            combined_docs.append(wd)
 
-    # Extract Live Detected Codes for Terminology Matrix
-    rxnorm_codes: List[str] = []
-    snomed_codes: List[str] = []
-    loinc_codes: List[str] = []
-    cvx_codes: List[str] = []
-    ucum_codes: List[str] = []
-    icd10_codes: List[str] = []
-    cpt_codes: List[str] = []
-
-    # RxNorm from medications and allergy substances
-    for m in meds_list:
-        med = m.get("medication") or {}
-        c = med.get("code")
-        name = med.get("display_name") or "Medication"
-        if c:
-            rxnorm_codes.append(f"{c} ({name})")
-        dose_u = (m.get("dose") or {}).get("unit")
-        if dose_u and dose_u not in ucum_codes:
-            ucum_codes.append(str(dose_u))
-        ind = m.get("indication") or {}
-        if ind.get("code"):
-            snomed_codes.append(f"{ind.get('code')} ({ind.get('display_name') or 'Indication'})")
-
-    for a in allergies_list:
-        sub = a.get("substance") or {}
-        c = sub.get("code")
-        name = sub.get("display_name") or "Substance"
-        cs = (sub.get("code_system_name") or "").upper()
-        if c:
-            if "RXNORM" in cs or str(c).isdigit():
-                rxnorm_codes.append(f"{c} ({name})")
-            else:
-                snomed_codes.append(f"{c} ({name})")
-        for rx in a.get("reactions", []):
-            rc = (rx.get("reaction") or {}).get("code")
-            rn = (rx.get("reaction") or {}).get("display_name") or "Reaction"
-            if rc:
-                snomed_codes.append(f"{rc} ({rn})")
-            sc = (rx.get("severity") or {}).get("code")
-            sn = (rx.get("severity") or {}).get("display_name") or "Severity"
-            if sc:
-                snomed_codes.append(f"{sc} ({sn})")
-
-    # Problems (SNOMED & ICD-10)
-    for p in problems_list:
-        prob = p.get("problem") or {}
-        c = prob.get("code")
-        name = prob.get("display_name") or "Problem"
-        if c:
-            snomed_codes.append(f"{c} ({name})")
-        for tr in prob.get("translations", []):
-            tc = tr.get("code")
-            tn = tr.get("display_name") or "Diagnosis"
-            if tc:
-                icd10_codes.append(f"{tc} ({tn})")
-
-    # LOINC (Document type, Vitals, Labs)
-    doc_type = meta.get("document_type") or {}
-    if doc_type.get("code"):
-        loinc_codes.append(f"{doc_type.get('code')} ({doc_type.get('display_name') or 'Document Type'})")
-
-    for p in vitals_panels:
-        for m in p.get("measurements", []):
-            vs = m.get("vital_sign") or {}
-            c = vs.get("code")
-            name = vs.get("display_name") or "Vital Sign"
-            if c:
-                loinc_codes.append(f"{c} ({name})")
-            u = (m.get("value") or {}).get("unit")
-            if u and u not in ucum_codes:
-                ucum_codes.append(str(u))
-
-    for l in labs_list:
-        test = l.get("test") or {}
-        c = test.get("code")
-        name = test.get("display_name") or "Lab Test"
-        if c:
-            loinc_codes.append(f"{c} ({name})")
-        u = (l.get("value") or {}).get("unit")
-        if u and u not in ucum_codes:
-            ucum_codes.append(str(u))
-
-    # CVX (Immunizations)
-    for imm in imm_list:
-        vax = imm.get("medication") or {}
-        c = vax.get("code")
-        name = vax.get("display_name") or "Vaccine"
-        if c:
-            cvx_codes.append(f"{c} ({name})")
-
-    # Procedures (CPT-4 / SNOMED)
-    for pr in proc_list:
-        proc = pr.get("procedure") or {}
-        c = proc.get("code")
-        name = proc.get("display_name") or "Procedure"
-        if c:
-            cpt_codes.append(f"{c} ({name})")
-
-    # Encounters
-    for e in enc_list:
-        enc = e.get("encounter") or {}
-        c = enc.get("code")
-        name = enc.get("display_name") or "Encounter"
-        if c:
-            cpt_codes.append(f"{c} ({name})")
-
-    # Deduplicate lists while preserving order
-    def dedup(lst):
-        seen = set()
-        res = []
-        for x in lst:
-            if x not in seen:
-                seen.add(x)
-                res.append(x)
-        return res
-
-    rxnorm_codes = dedup(rxnorm_codes)
-    snomed_codes = dedup(snomed_codes)
-    loinc_codes = dedup(loinc_codes)
-    cvx_codes = dedup(cvx_codes)
-    ucum_codes = dedup(ucum_codes)
-    icd10_codes = dedup(icd10_codes)
-    cpt_codes = dedup(cpt_codes)
-
-    # Build Dynamic codeSystemsData for Terminology Matrix
-    code_systems_data = [
-        {
-            "name": "LOINC",
-            "oid": "2.16.840.1.113883.6.1",
-            "category": "Observations / Labs",
-            "badge": "bg-blue-500/10 text-blue-400 border-blue-500/30",
-            "desc": "Logical Observation Identifiers Names and Codes for Lab Tests, Vitals, Clinical Documents, and Section Headings.",
-            "codes": loinc_codes or ["34133-9 (Summarization of Episode Note)", "8480-6 (Systolic BP)", "8462-4 (Diastolic BP)", "4548-4 (Hemoglobin A1c)"]
-        },
-        {
-            "name": "SNOMED CT",
-            "oid": "2.16.840.1.113883.6.96",
-            "category": "Clinical Findings",
-            "badge": "bg-purple-500/10 text-purple-400 border-purple-500/30",
-            "desc": "Systematized Nomenclature of Medicine for Clinical Findings, Diagnoses, Reactions, and Procedures.",
-            "codes": snomed_codes or ["44054006 (Type 2 Diabetes Mellitus)", "38341003 (Hypertensive disorder)", "247472004 (Hives)", "6736007 (Moderate)"]
-        },
-        {
-            "name": "RxNorm",
-            "oid": "2.16.840.1.113883.6.88",
-            "category": "Medications",
-            "badge": "bg-emerald-500/10 text-emerald-400 border-emerald-500/30",
-            "desc": "NLM Standardized Clinical Drug Nomenclature for Medications, Ingredients, Forms, and Strengths.",
-            "codes": rxnorm_codes or ["860975 (Metformin hydrochloride 500 MG)", "314076 (Lisinopril 10 MG)", "617314 (Atorvastatin 20 MG)", "70618 (Penicillin G)"]
-        },
-        {
-            "name": "ICD-10-CM",
-            "oid": "2.16.840.1.113883.6.3",
-            "category": "Diagnoses / Billing",
-            "badge": "bg-amber-500/10 text-amber-400 border-amber-500/30",
-            "desc": "International Classification of Diseases, Tenth Revision, Clinical Modification for Billing and Diagnoses.",
-            "codes": icd10_codes or ["E11.9 (Type 2 diabetes mellitus without complications)", "I10 (Essential hypertension)"]
-        },
-        {
-            "name": "CVX",
-            "oid": "2.16.840.1.113883.12.292",
-            "category": "Immunizations",
-            "badge": "bg-indigo-500/10 text-indigo-400 border-indigo-500/30",
-            "desc": "CDC Vaccines Administered Code System for Immunization Tracking.",
-            "codes": cvx_codes or ["140 (Influenza, seasonal, injectable, preservative free)"]
-        },
-        {
-            "name": "CPT-4",
-            "oid": "2.16.840.1.113883.6.12",
-            "category": "Procedures / Visits",
-            "badge": "bg-rose-500/10 text-rose-400 border-rose-500/30",
-            "desc": "Current Procedural Terminology for Medical, Surgical, and Diagnostic Procedures.",
-            "codes": cpt_codes or ["99214 (Office/outpatient visit for established patient)"]
-        },
-        {
-            "name": "UCUM",
-            "oid": "2.16.840.1.113883.6.8",
-            "category": "Units of Measure",
-            "badge": "bg-teal-500/10 text-teal-400 border-teal-500/30",
-            "desc": "Unified Code for Units of Measure for Lab & Vital Sign Physical Quantities (mm[Hg], mg, /min, etc.).",
-            "codes": ucum_codes or ["mm[Hg]", "mg", "/min", "%", "mg/dL"]
-        }
-    ]
-
-    # Try to load the canonical docs/ccda_mapping_dashboard.html template
-    template_path = os.path.join(
-        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
-        "docs",
-        "ccda_mapping_dashboard.html",
+    page_title = f"{primary_doc['patient_name']} — {primary_doc['doc_title']} | HL7 C-CDA to JSON Mapping Matrix"
+    return _render_dashboard_html(
+        documents=combined_docs,
+        active_doc_key=primary_doc["key"],
+        page_title=page_title,
     )
 
-    if os.path.exists(template_path):
-        try:
-            with open(template_path, "r", encoding="utf-8", errors="replace") as f:
-                template_html = f.read()
 
-            # Substitute dynamic codeSystemsData into the template
-            js_code_systems = json.dumps(code_systems_data, indent=4)
-            template_html = re.sub(
-                r'const codeSystemsData = \[.*?\];',
-                lambda m: f'const codeSystemsData = {js_code_systems};',
-                template_html,
-                flags=re.DOTALL,
-            )
+def _render_dashboard_html(
+    documents: List[Dict[str, Any]],
+    active_doc_key: str,
+    page_title: str,
+) -> str:
+    host_theme = detect_host_system_theme()
+    mapping_sections = copy.deepcopy(MAPPING_SECTIONS)
 
-            # Update the Full Document XML snippet and JSON snippet in sectionsData
-            js_xml = json.dumps(raw_input)
-            js_json = json.dumps(json_payload)
+    first_doc = documents[0]
+    for sec in mapping_sections:
+        if sec["id"] == "full_files":
+            sec["cda_template"] = first_doc["filename"]
+            sec["loinc"] = f"{first_doc['doc_loinc']} ({first_doc['doc_loinc_name']})"
 
-            full_files_pattern = r'"id":\s*"full_files",\s*"title":\s*"[^"]+",\s*"badge":\s*"[^"]+",\s*"loinc":\s*"[^"]+",\s*"cda_template":\s*"[^"]+",\s*"description":\s*"[^"]+",\s*"xml_snippet":\s*".*?",\s*"json_snippet":\s*".*?",\s*"fields":'
-            full_files_replacement = f'''"id": "full_files",
-      "title": "Complete Clinical Document & Structured JSON Inspector",
-      "badge": "Full Files View",
-      "loinc": "Full Document Payload",
-      "cda_template": "{html.escape(input_filename)}",
-      "description": "Complete source HL7 C-CDA XML document and transformed standardized JSON output for {html.escape(patient_name)}.",
-      "xml_snippet": {js_xml},
-      "json_snippet": {js_json},
-      "fields":'''
+    bundle = {
+        "system_theme": host_theme,
+        "active_doc_key": active_doc_key,
+        "documents": documents,
+        "mapping_sections": mapping_sections,
+        "vocabulary_registry": VOCABULARY_REGISTRY,
+        "molecules": MOLECULAR_LIBRARY,
+    }
 
-            template_html = re.sub(
-                full_files_pattern,
-                lambda m: full_files_replacement,
-                template_html,
-                flags=re.DOTALL,
-            )
+    # Prevent </script> injection inside embedded JSON
+    bundle_json = json.dumps(bundle, ensure_ascii=False).replace("</", "<\\/")
+    escaped_title = html.escape(page_title)
 
-            # Update Document Title
-            template_html = re.sub(
-                r'<title>.*?</title>',
-                f'<title>{html.escape(patient_name)} - {html.escape(doc_title)} | HL7 C-CDA Mapping Matrix & Dashboard</title>',
-                template_html,
-            )
-
-            return template_html
-        except Exception:
-            pass
-
-    # Fallback to direct HTML generation if template path is unavailable
     return f"""<!DOCTYPE html>
-<html lang="en" class="dark">
+<html lang="en" data-theme="light">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{html.escape(patient_name)} - {html.escape(doc_title)} | C-CDA Dashboard</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <title>{escaped_title}</title>
+  <meta name="description" content="Interactive HL7 C-CDA R2.1 to JSON clinical transformation dashboard with empirical telemetry, terminology concentration matrices, relationship node maps, and 3D pharmacotherapy structures.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400..700;1,9..40,400..600&family=IBM+Plex+Mono:wght@400;500;600&family=Instrument+Serif:ital@0;1&display=swap" rel="stylesheet">
+  <style>
+    /* ==========================================================================
+       1. DESIGN SYSTEM TOKENS (DESIGN.md Section 1, 3, 5)
+       ========================================================================== */
+    :root,
+    [data-theme="light"] {{
+      --bg: #FAFAF9;
+      --surface: #FFFFFF;
+      --border: #E7E5E4;
+      --text-primary: #1C1917;
+      --text-secondary: #787774;
+      --chart-grid: #E7E5E4;
+      --surface-subtle: #F5F5F4;
+      --code-surface: #FAFAF9;
+    }}
+
+    [data-theme="dark"] {{
+      --bg: #0D0E11;
+      --surface: #16171D;
+      --border: #292A30;
+      --text-primary: #ECE8E2;
+      --text-secondary: #9A9895;
+      --chart-grid: #292A30;
+      --surface-subtle: #1D1F27;
+      --code-surface: #0D0E11;
+    }}
+
+    :root {{
+      /* Semantic Data Visualization Palette (DESIGN.md Section 5) */
+      --viz-teal: #0D9488;
+      --viz-amber: #D97706;
+      --viz-indigo: #4F46E5;
+      --viz-emerald: #059669;
+      --viz-rose: #E11D48;
+
+      /* Typography Hierarchy (DESIGN.md Section 1) */
+      --font-sans: 'DM Sans', ui-sans-serif, system-ui, sans-serif;
+      --font-serif: 'Instrument Serif', Georgia, Cambria, serif;
+      --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+      /* Structural Geometry */
+      --radius-pane: 8px;
+      --radius-ctrl: 6px;
+    }}
+
+    *, *::before, *::after {{
+      box-sizing: border-box;
+    }}
+
+    html, body {{
+      margin: 0;
+      padding: 0;
+      background-color: var(--bg);
+      color: var(--text-primary);
+      font-family: var(--font-sans);
+      font-size: 14px;
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }}
+
+    /* Tabular numerals across all monospaced & numerical surfaces */
+    code, pre, .mono, .tabular {{
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+    }}
+
+    /* ==========================================================================
+       2. TOP NAVIGATION BAR & THREE-ICON THEME SELECTOR
+       ========================================================================== */
+    .topbar {{
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background-color: var(--surface);
+      border-bottom: 1px solid var(--border);
+    }}
+
+    .topbar-inner {{
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 12px 20px;
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }}
+
+    .brand-group {{
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }}
+
+    .brand-title {{
+      margin: 0;
+      font-family: var(--font-serif);
+      font-weight: 400;
+      font-size: 1.7rem;
+      line-height: 1.1;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+    }}
+
+    .brand-subtitle {{
+      margin: 0;
+      font-size: 12px;
+      color: var(--text-secondary);
+    }}
+
+    .toolbar-controls {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+    }}
+
+    .ctrl-select,
+    .ctrl-input,
+    .ctrl-btn {{
+      height: 32px;
+      background-color: var(--bg);
+      color: var(--text-primary);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-ctrl);
+      font-family: var(--font-sans);
+      font-size: 12px;
+      padding: 0 10px;
+      transition: border-color 0.15s ease, background-color 0.15s ease;
+    }}
+
+    .ctrl-select {{
+      font-weight: 500;
+      cursor: pointer;
+      max-width: 280px;
+    }}
+
+    .ctrl-input {{
+      width: 230px;
+    }}
+
+    .ctrl-select:focus,
+    .ctrl-input:focus,
+    .ctrl-btn:focus-visible,
+    .theme-btn:focus-visible {{
+      outline: none;
+      border-color: var(--viz-teal);
+    }}
+
+    .ctrl-btn {{
+      cursor: pointer;
+      font-weight: 500;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      white-space: nowrap;
+    }}
+
+    .ctrl-btn:hover,
+    .ctrl-select:hover {{
+      background-color: var(--surface-subtle);
+    }}
+
+    .ctrl-btn.active {{
+      background-color: var(--surface);
+      border-color: var(--viz-teal);
+      color: var(--viz-teal);
+    }}
+
+    .search-wrap {{
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+    }}
+
+    .search-badge {{
+      position: absolute;
+      right: 6px;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 10px;
+      padding: 1px 5px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background-color: var(--surface);
+      color: var(--text-secondary);
+      pointer-events: none;
+    }}
+
+    .search-badge.has-hits {{
+      color: var(--viz-emerald);
+      border-color: var(--viz-emerald);
+    }}
+
+    .search-badge.no-hits {{
+      color: var(--viz-rose);
+      border-color: var(--viz-rose);
+    }}
+
+    .stream-indicator {{
+      font-family: var(--font-mono);
+      font-size: 11px;
+      padding: 0 8px;
+      height: 32px;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-ctrl);
+      background-color: var(--bg);
+      color: var(--text-secondary);
+    }}
+
+    .stream-dot {{
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background-color: var(--viz-teal);
+      display: inline-block;
+    }}
+
+    .stream-dot.live {{
+      background-color: var(--viz-emerald);
+    }}
+
+    /* Three-Icon Segmented Theme Switcher (DESIGN.md Section 3) */
+    .theme-segmented {{
+      display: inline-flex;
+      align-items: center;
+      background-color: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-ctrl);
+      padding: 2px;
+      gap: 2px;
+    }}
+
+    .theme-btn {{
+      width: 28px;
+      height: 26px;
+      padding: 0;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }}
+
+    .theme-btn:hover {{
+      color: var(--text-primary);
+    }}
+
+    .theme-btn.active {{
+      background-color: var(--surface);
+      color: var(--text-primary);
+      border-color: var(--border);
+    }}
+
+    .theme-btn svg {{
+      width: 15px;
+      height: 15px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+    }}
+
+    /* ==========================================================================
+       3. SINGLE-LEVEL BENTO GRID ARCHITECTURE (DESIGN.md Section 1 & 4)
+       ========================================================================== */
+    .workspace-container {{
+      max-width: 1480px;
+      margin: 0 auto;
+      padding: 18px 20px 36px;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }}
+
+    .bento-row {{
+      display: grid;
+      gap: 16px;
+    }}
+
+    .bento-telemetry {{
+      grid-template-columns: minmax(280px, 1.55fr) repeat(3, minmax(0, 1fr)) minmax(260px, 1.45fr);
+      align-items: stretch;
+    }}
+
+    .bento-analytics {{
+      grid-template-columns: 7fr 5fr;
+    }}
+
+    .bento-spatial {{
+      grid-template-columns: 6fr 6fr;
+    }}
+
+    .bento-ledger {{
+      grid-template-columns: 7fr 5fr;
+    }}
+
+    .bento-full {{
+      grid-template-columns: minmax(0, 1fr);
+    }}
+
+    @media (max-width: 1340px) {{
+      .bento-telemetry {{
+        grid-template-columns: repeat(6, minmax(0, 1fr));
+      }}
+      .patient-subject-pane,
+      .provenance-custody-pane {{
+        grid-column: span 3;
+      }}
+      .kpi-compact-pane {{
+        grid-column: span 2;
+      }}
+    }}
+
+    @media (max-width: 1180px) {{
+      .bento-analytics,
+      .bento-spatial,
+      .bento-ledger {{
+        grid-template-columns: minmax(0, 1fr);
+      }}
+    }}
+
+    @media (max-width: 760px) {{
+      .bento-telemetry {{
+        grid-template-columns: minmax(0, 1fr);
+      }}
+      .patient-subject-pane,
+      .provenance-custody-pane,
+      .kpi-compact-pane {{
+        grid-column: 1 / -1;
+      }}
+      .ctrl-input {{
+        width: 100%;
+      }}
+    }}
+
+    /* Flat solid surface cell — strictly no multi-stop gradients or nested cards */
+    .bento-pane {{
+      background-color: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius-pane);
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      overflow: hidden;
+    }}
+
+    .kpi-pane {{
+      padding: 14px 16px;
+      justify-content: space-between;
+      gap: 6px;
+    }}
+
+    .patient-subject-pane,
+    .provenance-custody-pane {{
+      gap: 8px;
+    }}
+
+    .patient-subject-name {{
+      font-family: var(--font-sans);
+      font-size: 18.5px;
+      font-weight: 600;
+      line-height: 1.3;
+      letter-spacing: -0.015em;
+      color: var(--text-primary);
+      white-space: normal;
+      overflow: visible;
+      overflow-wrap: break-word;
+      word-break: break-word;
+    }}
+
+    .provenance-author-name {{
+      font-family: var(--font-sans);
+      font-size: 16px;
+      font-weight: 600;
+      line-height: 1.32;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+      white-space: normal;
+      overflow: visible;
+      overflow-wrap: break-word;
+      word-break: break-word;
+    }}
+
+    .patient-subject-details {{
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 4px 14px;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--text-secondary);
+    }}
+
+    .subject-fact {{
+      display: inline-flex;
+      align-items: baseline;
+      gap: 5px;
+      min-width: 0;
+    }}
+
+    .subject-fact-key {{
+      font-size: 10px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-secondary);
+      flex-shrink: 0;
+    }}
+
+    .subject-fact-val {{
+      color: var(--text-primary);
+      overflow-wrap: anywhere;
+    }}
+
+    .kpi-label {{
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-secondary);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 4px 8px;
+    }}
+
+    .kpi-primary {{
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 16.5px;
+      font-weight: 600;
+      line-height: 1.3;
+      color: var(--text-primary);
+      white-space: normal;
+      overflow-wrap: break-word;
+      word-break: break-word;
+    }}
+
+    .kpi-meta {{
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--text-secondary);
+      white-space: normal;
+      overflow-wrap: break-word;
+      word-break: break-word;
+    }}
+
+    /* Concise Text-First Pane Headers */
+    .pane-header {{
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }}
+
+    .pane-title-group {{
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }}
+
+    .pane-title {{
+      margin: 0;
+      font-family: var(--font-sans);
+      font-size: 14px;
+      font-weight: 600;
+      letter-spacing: -0.01em;
+      color: var(--text-primary);
+    }}
+
+    .pane-actions {{
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 6px;
+    }}
+
+    .pane-footer {{
+      padding: 9px 16px;
+      border-top: 1px solid var(--border);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      line-height: 1.4;
+      color: var(--text-secondary);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 12px;
+      min-height: 36px;
+    }}
+
+    /* High-Signal Status Indicators (DESIGN.md Section 1 & 5) */
+    .status-token {{
+      display: inline-flex;
+      align-items: center;
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11px;
+      font-weight: 500;
+      padding: 1px 7px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      color: var(--text-secondary);
+      background-color: transparent;
+      white-space: nowrap;
+    }}
+
+    .status-token.passing {{
+      color: var(--viz-emerald);
+      border-color: var(--viz-emerald);
+    }}
+
+    .status-token.warning {{
+      color: var(--viz-amber);
+      border-color: var(--viz-amber);
+    }}
+
+    .status-token.critical {{
+      color: var(--viz-rose);
+      border-color: var(--viz-rose);
+    }}
+
+    .status-token.nominal {{
+      color: var(--viz-teal);
+      border-color: var(--viz-teal);
+    }}
+
+    .status-token.specialized {{
+      color: var(--viz-indigo);
+      border-color: var(--viz-indigo);
+    }}
+
+    /* ==========================================================================
+       4. CHARTS, HEATMAP, SVG NODE MAP, AND 3D CANVAS VIEWPORTS
+       ========================================================================== */
+    .viz-viewport {{
+      position: relative;
+      width: 100%;
+      flex: 1;
+      min-height: 300px;
+      background-color: transparent; /* Uncluttered viewport inheriting surface */
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }}
+
+    .viz-svg {{
+      width: 100%;
+      height: 100%;
+      display: block;
+      user-select: none;
+    }}
+
+    #relationship-map-svg {{
+      cursor: grab;
+    }}
+
+    #relationship-map-svg:active {{
+      cursor: grabbing;
+    }}
+
+    #structural-3d-canvas {{
+      width: 100%;
+      height: 310px;
+      display: block;
+      cursor: grab;
+      background: transparent;
+    }}
+
+    #structural-3d-canvas:active {{
+      cursor: grabbing;
+    }}
+
+    .legend-row {{
+      padding: 8px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 14px;
+      font-size: 11px;
+      color: var(--text-secondary);
+    }}
+
+    .legend-item {{
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }}
+
+    .legend-swatch {{
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      display: inline-block;
+    }}
+
+    /* ==========================================================================
+       5. FLAT TAB STRIPS & MONOSPACED DATA TABLES (DESIGN.md Section 4)
+       ========================================================================== */
+    .tab-strip {{
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      padding: 0 12px;
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto;
+      background-color: var(--surface);
+    }}
+
+    .tab-btn {{
+      background: transparent;
+      border: none;
+      border-bottom: 2px solid transparent;
+      padding: 9px 11px;
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: color 0.15s ease, border-color 0.15s ease;
+    }}
+
+    .tab-btn:hover {{
+      color: var(--text-primary);
+    }}
+
+    .tab-btn.active {{
+      color: var(--text-primary);
+      border-bottom-color: var(--viz-teal);
+      font-weight: 600;
+    }}
+
+    .table-scroll {{
+      width: 100%;
+      overflow-x: auto;
+      max-height: 365px;
+      overflow-y: auto;
+    }}
+
+    .table-scroll-tall {{
+      max-height: 480px;
+    }}
+
+    .data-table {{
+      width: 100%;
+      border-collapse: collapse;
+      text-align: left;
+      font-size: 12px;
+    }}
+
+    .data-table th {{
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background-color: var(--surface);
+      color: var(--text-secondary);
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+    }}
+
+    .data-table td {{
+      padding: 9px 14px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 12px;
+      overflow-wrap: break-word;
+    }}
+
+    .data-table td.prose-cell {{
+      font-family: var(--font-sans);
+      font-size: 12px;
+      overflow-wrap: break-word;
+    }}
+
+    .data-table tbody tr:last-child td {{
+      border-bottom: none;
+    }}
+
+    .data-table tbody tr:hover {{
+      background-color: var(--surface-subtle);
+    }}
+
+    .section-divider-title {{
+      padding: 8px 16px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-secondary);
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      background-color: var(--bg);
+    }}
+
+    /* ==========================================================================
+       6. SIDE-BY-SIDE HL7 C-CDA XML & NORMALIZED JSON WORKSPACE
+       ========================================================================== */
+    .domain-meta-bar {{
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      background-color: var(--bg);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-size: 12px;
+    }}
+
+    .code-split {{
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      border-bottom: 1px solid var(--border);
+    }}
+
+    @media (max-width: 980px) {{
+      .code-split {{
+        grid-template-columns: minmax(0, 1fr);
+      }}
+      .code-pane-left {{
+        border-right: none !important;
+        border-bottom: 1px solid var(--border);
+      }}
+    }}
+
+    .code-pane-left {{
+      border-right: 1px solid var(--border);
+      min-width: 0;
+    }}
+
+    .code-pane-right {{
+      min-width: 0;
+    }}
+
+    .code-pane-bar {{
+      padding: 8px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px 10px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-secondary);
+      background-color: var(--surface);
+    }}
+
+    .code-pre {{
+      margin: 0;
+      padding: 14px;
+      max-height: 410px;
+      overflow: auto;
+      background-color: var(--code-surface);
+      color: var(--text-primary);
+      font-family: var(--font-mono);
+      font-variant-numeric: tabular-nums;
+      font-size: 11.5px;
+      line-height: 1.55;
+      white-space: pre;
+    }}
+
+    mark.search-hit {{
+      background-color: var(--viz-amber);
+      color: #FFFFFF;
+      padding: 0 2px;
+      border-radius: 2px;
+    }}
+
+    .hidden {{
+      display: none !important;
+    }}
+  </style>
 </head>
-<body class="bg-slate-950 text-slate-100 p-6">
-  <h1 class="text-xl font-bold text-white">{html.escape(patient_name)} - {html.escape(doc_title)}</h1>
-  <pre class="mt-4 p-4 bg-slate-900 rounded-xl text-xs font-mono overflow-auto"><code>{html.escape(json_payload)}</code></pre>
+<body>
+  <!-- TOP STICKY NAVIGATION & CONTROL SURFACE -->
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand-group">
+        <h1 class="brand-title">HL7 C-CDA to JSON Mapping Matrix</h1>
+      </div>
+
+      <div class="toolbar-controls">
+        <label for="doc-selector" class="hidden">Active Workspace Document</label>
+        <select id="doc-selector" class="ctrl-select" aria-label="Select workspace clinical document"></select>
+
+        <input id="local-file-input" type="file" accept=".xml,.ccda,.cda,.json" class="hidden" />
+        <button id="load-file-btn" type="button" class="ctrl-btn" title="Inspect local C-CDA XML or JSON file">Load File</button>
+
+        <div class="search-wrap">
+          <input
+            id="search-input"
+            type="search"
+            class="ctrl-input"
+            placeholder="Filter XPath, JSON, LOINC, RxNorm..."
+            aria-label="Filter XPath, JSON, LOINC, RxNorm"
+          />
+          <span id="search-hit-badge" class="search-badge hidden">0</span>
+        </div>
+
+        <div id="stream-status" class="stream-indicator hidden" title="Live SSE workspace stream">
+          <span id="stream-dot" class="stream-dot"></span>
+          <span id="stream-label">LIVE SSE</span>
+        </div>
+
+        <!-- Three-Icon Theme Selector (DESIGN.md Section 3) -->
+        <div class="theme-segmented" role="group" aria-label="Theme Mode">
+          <button
+            id="theme-btn-light"
+            type="button"
+            class="theme-btn"
+            title="Light Theme"
+            aria-label="Light Theme"
+            data-theme-mode="light"
+            aria-pressed="false"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <line x1="12" y1="2" x2="12" y2="4"></line>
+              <line x1="12" y1="20" x2="12" y2="22"></line>
+              <line x1="4.93" y1="4.93" x2="6.34" y2="6.34"></line>
+              <line x1="17.66" y1="17.66" x2="19.07" y2="19.07"></line>
+              <line x1="2" y1="12" x2="4" y2="12"></line>
+              <line x1="20" y1="12" x2="22" y2="12"></line>
+              <line x1="4.93" y1="19.07" x2="6.34" y2="17.66"></line>
+              <line x1="17.66" y1="6.34" x2="19.07" y2="4.93"></line>
+            </svg>
+          </button>
+          <button
+            id="theme-btn-dark"
+            type="button"
+            class="theme-btn"
+            title="Dark Theme"
+            aria-label="Dark Theme"
+            data-theme-mode="dark"
+            aria-pressed="false"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+          <button
+            id="theme-btn-system"
+            type="button"
+            class="theme-btn active"
+            title="System Theme"
+            aria-label="System Theme"
+            data-theme-mode="system"
+            aria-pressed="true"
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+              <line x1="8" y1="21" x2="16" y2="21"></line>
+              <line x1="12" y1="17" x2="12" y2="21"></line>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </div>
+  </header>
+
+  <!-- MAIN SINGLE-LEVEL BENTO WORKSPACE -->
+  <main class="workspace-container">
+
+    <!-- ROW 1: EMPIRICAL TELEMETRY & CONFORMANCE STRIP -->
+    <section class="bento-row bento-telemetry" aria-label="Document Telemetry Summary">
+      <div class="bento-pane kpi-pane patient-subject-pane">
+        <div class="kpi-label">
+          <span>Patient Subject</span>
+          <span id="kpi-patient-mrn" class="mono"></span>
+        </div>
+        <div id="kpi-patient-name" class="patient-subject-name"></div>
+        <div class="patient-subject-details">
+          <span class="subject-fact"><span class="subject-fact-key">DOB</span><span id="kpi-patient-dob" class="subject-fact-val"></span></span>
+          <span class="subject-fact"><span class="subject-fact-key">Sex</span><span id="kpi-patient-gender" class="subject-fact-val"></span></span>
+          <span class="subject-fact"><span class="subject-fact-key">Source</span><span id="kpi-patient-file" class="subject-fact-val"></span></span>
+        </div>
+      </div>
+
+      <div class="bento-pane kpi-pane kpi-compact-pane">
+        <div class="kpi-label">
+          <span>Conformance</span>
+          <span id="kpi-conformance-badge" class="status-token"></span>
+        </div>
+        <div id="kpi-doc-loinc" class="kpi-primary"></div>
+        <div id="kpi-validation-summary" class="kpi-meta"></div>
+      </div>
+
+      <div class="bento-pane kpi-pane kpi-compact-pane">
+        <div class="kpi-label">
+          <span>Clinical Entries</span>
+          <span id="kpi-section-count" class="mono"></span>
+        </div>
+        <div id="kpi-total-entries" class="kpi-primary"></div>
+        <div id="kpi-entry-breakdown" class="kpi-meta"></div>
+      </div>
+
+      <div class="bento-pane kpi-pane kpi-compact-pane">
+        <div class="kpi-label">
+          <span>Terminology</span>
+          <span id="kpi-active-vocabs" class="mono"></span>
+        </div>
+        <div id="kpi-resolved-codes" class="kpi-primary"></div>
+        <div id="kpi-nullflavor-summary" class="kpi-meta"></div>
+      </div>
+
+      <div class="bento-pane kpi-pane provenance-custody-pane">
+        <div class="kpi-label">
+          <span>Provenance Custody</span>
+        </div>
+        <div id="kpi-author" class="provenance-author-name"></div>
+        <div class="patient-subject-details">
+          <span class="subject-fact"><span class="subject-fact-key">ID</span><span id="kpi-doc-id" class="subject-fact-val"></span></span>
+          <span class="subject-fact"><span class="subject-fact-key">Date</span><span id="kpi-effective-time" class="subject-fact-val"></span></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- ROW 2: 2D QUANTITATIVE PLOT & TERMINOLOGY CONCENTRATION HEATMAP -->
+    <section class="bento-row bento-analytics" aria-label="Quantitative Plots and Terminology Matrix">
+      <!-- Quantitative Biomarker & Cohort Plot -->
+      <article class="bento-pane">
+        <div class="pane-header">
+          <h2 class="pane-title">Quantitative Clinical Biomarker &amp; Vital Signs Plot</h2>
+          <div class="pane-actions">
+            <button id="chart-mode-biomarkers" type="button" class="ctrl-btn active">Biomarker Thresholds</button>
+            <button id="chart-mode-cohort" type="button" class="ctrl-btn">Workspace Cohort</button>
+          </div>
+        </div>
+        <div class="legend-row">
+          <span class="legend-item"><span class="legend-swatch" style="background:#059669"></span>In-Range</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#0D9488"></span>Nominal</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#4F46E5"></span>Cohort</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#D97706"></span>Borderline</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#E11D48"></span>Out-of-Range</span>
+        </div>
+        <div class="viz-viewport" style="min-height: 290px;">
+          <svg id="quantitative-chart-svg" class="viz-svg" viewBox="0 0 720 280" role="img" aria-label="Quantitative Clinical Biomarker Chart"></svg>
+        </div>
+        <div class="pane-footer">
+          <span id="quant-chart-readout">Hover a bar to inspect value, unit, reference interval, and LOINC code.</span>
+        </div>
+      </article>
+
+      <!-- Section x Vocabulary Concentration Heatmap -->
+      <article class="bento-pane">
+        <div class="pane-header">
+          <h2 class="pane-title">Terminology Concentration Matrix</h2>
+        </div>
+        <div class="legend-row">
+          <span class="legend-item">0</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#0D9488"></span>Low</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#4F46E5"></span>Medium</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#E11D48"></span>High</span>
+        </div>
+        <div class="viz-viewport" style="min-height: 290px;">
+          <svg id="heatmap-svg" class="viz-svg" viewBox="0 0 520 280" role="img" aria-label="Section by Terminology Concentration Heatmap"></svg>
+        </div>
+        <div class="pane-footer">
+          <span id="heatmap-readout">Hover a matrix cell to inspect resolved codes.</span>
+        </div>
+      </article>
+    </section>
+
+    <!-- ROW 3: INTERACTIVE RELATIONSHIP NODE MAP & 3D STRUCTURAL DATA DIAGRAM -->
+    <section class="bento-row bento-spatial" aria-label="Network Topology and 3D Structural Diagram">
+      <!-- Interactive Relationship Node Map (DESIGN.md Section 4) -->
+      <article class="bento-pane">
+        <div class="pane-header">
+          <h2 class="pane-title">Interactive Relationship Node Map</h2>
+          <div class="pane-actions">
+            <button id="graph-zoom-in" type="button" class="ctrl-btn" title="Zoom In">+</button>
+            <button id="graph-zoom-out" type="button" class="ctrl-btn" title="Zoom Out">&minus;</button>
+            <button id="graph-reset-btn" type="button" class="ctrl-btn">Reset</button>
+          </div>
+        </div>
+        <div class="viz-viewport" style="min-height: 310px;">
+          <svg id="relationship-map-svg" class="viz-svg" viewBox="-430 -300 860 600" role="img" aria-label="Interactive Clinical Relationship Node Map"></svg>
+        </div>
+        <div class="pane-footer">
+          <span id="node-map-readout">Drag to pan, scroll to zoom, or select a node to inspect clinical details.</span>
+          <span id="node-map-stats"></span>
+        </div>
+      </article>
+
+      <!-- Structural Data Diagram (3D WebGL + Software Projection Fallback) (DESIGN.md Section 4) -->
+      <article class="bento-pane">
+        <div class="pane-header">
+          <h2 class="pane-title">Structural Data Diagram</h2>
+          <div class="pane-actions">
+            <label for="molecule-selector" class="hidden">Select 3D Structure</label>
+            <select id="molecule-selector" class="ctrl-select" style="max-width: 220px;" aria-label="Select 3D Molecular or Schema Structure"></select>
+            <button id="toggle-spin-btn" type="button" class="ctrl-btn active" title="Toggle continuous 3D rotation">Spin</button>
+            <button id="toggle-renderer-btn" type="button" class="ctrl-btn" title="Switch between hardware WebGL and 2D Software Projection"></button>
+          </div>
+        </div>
+        <div class="legend-row">
+          <span class="legend-item"><span class="legend-swatch" style="background:#0D9488"></span>C / Backbone</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#4F46E5"></span>N / Ring</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#E11D48"></span>O / Carbonyl</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#D97706"></span>S / Heteroatom</span>
+          <span class="legend-item"><span class="legend-swatch" style="background:#059669"></span>Pharmacophore</span>
+        </div>
+        <div class="viz-viewport" style="min-height: 310px;">
+          <canvas id="structural-3d-canvas" width="680" height="310" aria-label="3D Structural Data Diagram"></canvas>
+        </div>
+        <div class="pane-footer">
+          <span id="molecule-readout"></span>
+        </div>
+      </article>
+    </section>
+
+    <!-- ROW 4: CLINICAL RECORDS & CONFORMANCE / PROVENANCE CITATIONS -->
+    <section class="bento-row bento-ledger" aria-label="Clinical Records and Validation Ledger">
+      <!-- Extracted Clinical Records Table -->
+      <article class="bento-pane">
+        <div class="pane-header">
+          <h2 class="pane-title">Clinical Records</h2>
+          <span id="clinical-ledger-count" class="status-token"></span>
+        </div>
+        <div class="tab-strip" role="tablist" aria-label="Clinical Record Domains">
+          <button type="button" class="tab-btn active" data-ledger-tab="medications">Medications</button>
+          <button type="button" class="tab-btn" data-ledger-tab="allergies">Allergies</button>
+          <button type="button" class="tab-btn" data-ledger-tab="problems">Problems &amp; ICD-10</button>
+          <button type="button" class="tab-btn" data-ledger-tab="observations">Vitals &amp; Labs</button>
+          <button type="button" class="tab-btn" data-ledger-tab="activities">Procedures &amp; Vaccines</button>
+        </div>
+        <div class="table-scroll">
+          <table class="data-table">
+            <thead id="clinical-ledger-head"></thead>
+            <tbody id="clinical-ledger-body"></tbody>
+          </table>
+        </div>
+      </article>
+
+      <!-- Structural Validation & Provenance Citations -->
+      <article class="bento-pane">
+        <div class="pane-header">
+          <h2 class="pane-title">Conformance &amp; Provenance</h2>
+          <span id="validation-overall-token" class="status-token"></span>
+        </div>
+        <div class="table-scroll" style="max-height: 195px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Rule</th>
+                <th>State</th>
+                <th>Finding</th>
+              </tr>
+            </thead>
+            <tbody id="validation-table-body"></tbody>
+          </table>
+        </div>
+        <div class="section-divider-title">Provenance Citations</div>
+        <div class="table-scroll" style="max-height: 185px;">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>Role</th>
+                <th>Actor / Organization</th>
+                <th>OID / NPI</th>
+                <th>XPath</th>
+              </tr>
+            </thead>
+            <tbody id="provenance-table-body"></tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+
+    <!-- ROW 5: COMPLETE C-CDA TO JSON MAPPING SPECIFICATION, DUAL CODE INSPECTOR & TERMINOLOGY MATRIX -->
+    <section class="bento-row bento-full" aria-label="C-CDA to JSON Mapping Specification">
+      <article class="bento-pane">
+        <div class="pane-header">
+          <h2 class="pane-title">XML-to-JSON Mapping Inspector</h2>
+          <div class="pane-actions">
+            <button id="slice-mode-live" type="button" class="ctrl-btn active" title="Show live JSON extracted from the selected workspace document">Live Document JSON</button>
+            <button id="slice-mode-spec" type="button" class="ctrl-btn" title="Show canonical reference mapping snippet">Reference Snippet</button>
+          </div>
+        </div>
+
+        <!-- Section Navigation Tabs -->
+        <div id="mapping-tabs" class="tab-strip" role="tablist" aria-label="C-CDA Mapping Domains">
+          <button type="button" class="tab-btn active" data-map-tab="header_demographics">Header &amp; Demographics</button>
+          <button type="button" class="tab-btn" data-map-tab="allergies">Allergies &amp; Reactions</button>
+          <button type="button" class="tab-btn" data-map-tab="medications">Medications</button>
+          <button type="button" class="tab-btn" data-map-tab="problems">Problems &amp; Conditions</button>
+          <button type="button" class="tab-btn" data-map-tab="vital_signs">Vital Signs</button>
+          <button type="button" class="tab-btn" data-map-tab="results">Diagnostic Results / Labs</button>
+          <button type="button" class="tab-btn" data-map-tab="immunizations">Immunizations</button>
+          <button type="button" class="tab-btn" data-map-tab="encounters_procedures">Encounters &amp; Procedures</button>
+          <button type="button" class="tab-btn" data-map-tab="social_history_plan">Social History &amp; Care Plan</button>
+          <button type="button" class="tab-btn" data-map-tab="full_files">Full Document (XML &amp; JSON)</button>
+          <button type="button" class="tab-btn" data-map-tab="vocabulary_matrix">Terminology Matrix</button>
+        </div>
+
+        <!-- Domain Metadata Banner -->
+        <div id="domain-meta-bar" class="domain-meta-bar"></div>
+
+        <!-- Dual XML / JSON Code Panes -->
+        <div id="dual-code-workspace" class="code-split">
+          <div class="code-pane-left">
+            <div class="code-pane-bar">
+              <span>HL7 C-CDA XML</span>
+              <button id="copy-xml-btn" type="button" class="ctrl-btn" style="height:24px; font-size:11px;">Copy XML</button>
+            </div>
+            <pre id="xml-code-pre" class="code-pre"><code></code></pre>
+          </div>
+          <div class="code-pane-right">
+            <div class="code-pane-bar">
+              <span id="json-pane-label">Parsed JSON</span>
+              <button id="copy-json-btn" type="button" class="ctrl-btn" style="height:24px; font-size:11px;">Copy JSON</button>
+            </div>
+            <pre id="json-code-pre" class="code-pre"><code></code></pre>
+          </div>
+        </div>
+
+        <!-- Field-by-Field Conversion & Transformation Rules Table -->
+        <div id="mapping-rules-container">
+          <div class="section-divider-title" style="display:flex; justify-content:space-between; align-items:center;">
+            <span>XPath-to-JSON Mapping Rules</span>
+            <span id="mapping-field-count" class="mono"></span>
+          </div>
+          <div class="table-scroll table-scroll-tall">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>C-CDA XML XPath</th>
+                  <th>JSON Target Path</th>
+                  <th>HL7 Type</th>
+                  <th>Terminology</th>
+                  <th>Transformation &amp; NullFlavor Fallback</th>
+                </tr>
+              </thead>
+              <tbody id="mapping-rules-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Terminology Matrix View (shown when Terminology Matrix tab is active) -->
+        <div id="vocab-matrix-container" class="hidden">
+          <div class="table-scroll table-scroll-tall">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Vocabulary</th>
+                  <th>OID</th>
+                  <th>Domain</th>
+                  <th>Count</th>
+                  <th>Resolved Codes</th>
+                </tr>
+              </thead>
+              <tbody id="vocab-matrix-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </article>
+    </section>
+  </main>
+
+  <!-- EMBEDDED EMPIRICAL WORKSPACE DATA BUNDLE -->
+  <script id="ccda-data-bundle" type="application/json">{bundle_json}</script>
+
+  <!-- SELF-CONTAINED DASHBOARD ENGINE -->
+  <script>
+  (function () {{
+    "use strict";
+
+    // =========================================================================
+    // 1. STATE & DATA BUNDLE INITIALIZATION
+    // =========================================================================
+    const rawBundleEl = document.getElementById("ccda-data-bundle");
+    const BUNDLE = JSON.parse(rawBundleEl ? rawBundleEl.textContent : "{{}}");
+
+    const PALETTE = {{
+      teal: "#0D9488",
+      amber: "#D97706",
+      indigo: "#4F46E5",
+      emerald: "#059669",
+      rose: "#E11D48"
+    }};
+
+    const state = {{
+      themeMode: "system",           // 'light' | 'dark' | 'system'
+      resolvedTheme: "light",        // 'light' | 'dark'
+      activeDocKey: BUNDLE.active_doc_key || (BUNDLE.documents && BUNDLE.documents[0] ? BUNDLE.documents[0].key : ""),
+      chartMode: "biomarkers",       // 'biomarkers' | 'cohort'
+      ledgerTab: "medications",
+      mapTab: "header_demographics",
+      useLiveJsonSlice: true,
+      searchQuery: "",
+      // Preserved SVG Node Map pan/zoom state (never reset on data or theme updates!)
+      graph: {{
+        panX: 0,
+        panY: 0,
+        zoom: 1.0,
+        dragging: false,
+        lastX: 0,
+        lastY: 0,
+        selectedNodeId: "patient_root"
+      }},
+      // Preserved 3D Camera & Renderer state (never reset on data or theme updates!)
+      mol3d: {{
+        activeId: "",
+        rotX: 0.38,
+        rotY: -0.52,
+        zoom: 1.0,
+        autoSpin: true,
+        dragging: false,
+        lastX: 0,
+        lastY: 0,
+        webglSupported: false,
+        useSoftwareFallback: false,
+        gl: null,
+        programPoint: null,
+        programLine: null,
+        hoveredAtom: null,
+        projectedAtoms: []
+      }}
+    }};
+
+    function getActiveDoc() {{
+      const docs = BUNDLE.documents || [];
+      return docs.find(function (d) {{ return d.key === state.activeDocKey; }}) || docs[0];
+    }}
+
+    function escapeHtml(str) {{
+      if (str === null || str === undefined) return "";
+      return String(str)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }}
+
+    function escapeRegExp(str) {{
+      return str.replace(/[.*+?^${{}}()|[\\]\\\\]/g, "\\\\$&");
+    }}
+
+    function highlightText(escapedStr, query) {{
+      if (!query) return escapedStr;
+      const re = new RegExp("(" + escapeRegExp(escapeHtml(query)) + ")", "gi");
+      return escapedStr.replace(re, '<mark class="search-hit">$1</mark>');
+    }}
+
+    // =========================================================================
+    // 2. LIGHT, DARK & CROSS-PLATFORM SYSTEM THEME ENGINE (DESIGN.md Section 3)
+    // =========================================================================
+    const THEME_STORAGE_KEY = "ccda-dashboard-theme-mode";
+    const mediaQueryDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+    function resolveSystemTheme() {{
+      if (mediaQueryDark && typeof mediaQueryDark.matches === "boolean") {{
+        // Check if browser exposes a valid media query; fall back to host OS bundle if unsupported
+        if (mediaQueryDark.media && mediaQueryDark.media !== "not all") {{
+          return mediaQueryDark.matches ? "dark" : "light";
+        }}
+      }}
+      return BUNDLE.system_theme === "dark" ? "dark" : "light";
+    }}
+
+    function applyThemeMode(mode, persist) {{
+      if (mode !== "light" && mode !== "dark" && mode !== "system") {{
+        mode = "system";
+      }}
+      state.themeMode = mode;
+      state.resolvedTheme = (mode === "system") ? resolveSystemTheme() : mode;
+
+      document.documentElement.setAttribute("data-theme", state.resolvedTheme);
+
+      const btnIds = [
+        ["theme-btn-light", "light"],
+        ["theme-btn-dark", "dark"],
+        ["theme-btn-system", "system"]
+      ];
+      btnIds.forEach(function (pair) {{
+        const btn = document.getElementById(pair[0]);
+        if (!btn) return;
+        const isActive = (pair[1] === mode);
+        btn.classList.toggle("active", isActive);
+        btn.setAttribute("aria-pressed", isActive ? "true" : "false");
+      }});
+
+      if (persist) {{
+        try {{
+          localStorage.setItem(THEME_STORAGE_KEY, mode);
+        }} catch (e) {{}}
+      }}
+
+      // Cleanly re-render theme-aware visualizations without resetting camera or viewport
+      renderQuantitativeChart();
+      renderHeatmap();
+      renderRelationshipNodeMap();
+      draw3DScene();
+    }}
+
+    function initTheme() {{
+      let saved = "system";
+      try {{
+        const stored = localStorage.getItem(THEME_STORAGE_KEY);
+        if (stored === "light" || stored === "dark" || stored === "system") {{
+          saved = stored;
+        }}
+      }} catch (e) {{}}
+      applyThemeMode(saved, false);
+
+      if (mediaQueryDark) {{
+        const onSystemChange = function () {{
+          if (state.themeMode === "system") {{
+            applyThemeMode("system", false);
+          }}
+        }};
+        if (typeof mediaQueryDark.addEventListener === "function") {{
+          mediaQueryDark.addEventListener("change", onSystemChange);
+        }} else if (typeof mediaQueryDark.addListener === "function") {{
+          mediaQueryDark.addListener(onSystemChange);
+        }}
+      }}
+
+      ["theme-btn-light", "theme-btn-dark", "theme-btn-system"].forEach(function (id) {{
+        const btn = document.getElementById(id);
+        if (btn) {{
+          btn.addEventListener("click", function () {{
+            applyThemeMode(btn.getAttribute("data-theme-mode") || "system", true);
+          }});
+        }}
+      }});
+    }}
+
+    function getThemeColors() {{
+      const isDark = state.resolvedTheme === "dark";
+      return {{
+        isDark: isDark,
+        bg: isDark ? "#0D0E11" : "#FAFAF9",
+        surface: isDark ? "#16171D" : "#FFFFFF",
+        border: isDark ? "#292A30" : "#E7E5E4",
+        grid: isDark ? "#292A30" : "#E7E5E4",
+        textPrimary: isDark ? "#ECE8E2" : "#1C1917",
+        textSecondary: isDark ? "#9A9895" : "#787774"
+      }};
+    }}
+
+    // =========================================================================
+    // 3. TOP TELEMETRY & KPI STRIP
+    // =========================================================================
+    function formatPatientIdBadge(mrn) {{
+      const m = String(mrn || "").trim();
+      if (!m || m.toLowerCase() === "unspecified") return "ID Unspecified";
+      return /^mrn/i.test(m) ? m : ("ID " + m);
+    }}
+
+    function renderTelemetryStrip() {{
+      const doc = getActiveDoc();
+      if (!doc) return;
+
+      document.getElementById("kpi-patient-name").textContent = doc.patient_name;
+      document.getElementById("kpi-patient-mrn").textContent = formatPatientIdBadge(doc.mrn);
+      document.getElementById("kpi-patient-dob").textContent = doc.dob || "Unspecified";
+      document.getElementById("kpi-patient-gender").textContent = doc.gender || "Unspecified";
+      document.getElementById("kpi-patient-file").textContent = doc.filename || "Unspecified";
+
+      const confBadge = document.getElementById("kpi-conformance-badge");
+      if (doc.conformance === "PASS") {{
+        confBadge.className = "status-token passing";
+        confBadge.textContent = "VALIDATED";
+      }} else if (doc.conformance === "WARN") {{
+        confBadge.className = "status-token warning";
+        confBadge.textContent = doc.warn_count + " WARNING" + (doc.warn_count === 1 ? "" : "S");
+      }} else {{
+        confBadge.className = "status-token critical";
+        confBadge.textContent = "NON-CONFORMING";
+      }}
+      document.getElementById("kpi-doc-loinc").textContent = "LOINC " + doc.doc_loinc;
+      document.getElementById("kpi-validation-summary").textContent = doc.doc_loinc_name;
+
+      const c = doc.counts || {{}};
+      const totalEntries = (c.allergies || 0) + (c.medications || 0) + (c.problems || 0) +
+        (c.vitals || 0) + (c.labs || 0) + (c.procedures || 0) + (c.immunizations || 0) + (c.encounters || 0);
+      document.getElementById("kpi-section-count").textContent = doc.section_count + " Sections";
+      document.getElementById("kpi-total-entries").textContent = totalEntries + " Entries";
+      document.getElementById("kpi-entry-breakdown").textContent =
+        "Meds " + c.medications + " · Prob " + c.problems + " · Aller " + c.allergies + " · Obs " + ((c.vitals || 0) + (c.labs || 0));
+
+      const totalSys = (doc.code_systems || []).length || 7;
+      const activeSys = (doc.code_systems || []).filter(function (cs) {{ return (cs.codes || []).length > 0; }}).length;
+      document.getElementById("kpi-active-vocabs").textContent = activeSys + " / " + totalSys + " Active";
+      document.getElementById("kpi-resolved-codes").textContent = doc.total_resolved_codes + " Codes";
+      document.getElementById("kpi-nullflavor-summary").textContent =
+        doc.null_flavor_count === 0
+          ? "0 nullFlavor fallbacks"
+          : doc.null_flavor_count + " nullFlavor / coercion guard" + (doc.null_flavor_count === 1 ? "" : "s");
+
+      const firstAuthor = (doc.provenance_records || []).find(function (p) {{ return p.role.indexOf("Author") === 0; }});
+      document.getElementById("kpi-author").textContent = firstAuthor ? firstAuthor.actor.split("(")[0].trim() : doc.doc_title;
+      document.getElementById("kpi-doc-id").textContent = doc.doc_id || "Unspecified";
+      document.getElementById("kpi-effective-time").textContent = doc.doc_date || "Unspecified";
+    }}
+
+    // =========================================================================
+    // 4. 2D QUANTITATIVE CLINICAL BIOMARKER & COHORT PLOT (DESIGN.md Section 5)
+    // =========================================================================
+    function stateColor(st) {{
+      if (st === "critical") return PALETTE.rose;
+      if (st === "warning") return PALETTE.amber;
+      if (st === "passing") return PALETTE.emerald;
+      if (st === "specialized") return PALETTE.indigo;
+      return PALETTE.teal;
+    }}
+
+    function renderQuantitativeChart() {{
+      const svg = document.getElementById("quantitative-chart-svg");
+      const doc = getActiveDoc();
+      if (!svg || !doc) return;
+      const tc = getThemeColors();
+
+      const W = 720, H = 280;
+      const padL = 160, padR = 96, padT = 20, padB = 34;
+      const plotW = W - padL - padR;
+      const plotH = H - padT - padB;
+
+      if (state.chartMode === "cohort") {{
+        // Multi-document comparison bar chart across workspace files
+        const docs = BUNDLE.documents || [];
+        const cats = [
+          {{ key: "medications", label: "Medications" }},
+          {{ key: "allergies", label: "Allergies" }},
+          {{ key: "problems", label: "Problems / Dx" }},
+          {{ key: "vitals", label: "Vital Signs" }},
+          {{ key: "labs", label: "Lab Results" }},
+          {{ key: "procedures", label: "Procedures" }},
+          {{ key: "immunizations", label: "Immunizations" }}
+        ];
+        let maxVal = 6;
+        docs.forEach(function (d) {{
+          cats.forEach(function (cat) {{
+            const v = (d.counts && d.counts[cat.key]) || 0;
+            if (v > maxVal) maxVal = v;
+          }});
+        }});
+
+        const seriesColors = [PALETTE.teal, PALETTE.indigo, PALETTE.emerald, PALETTE.amber];
+        let parts = [];
+
+        // Subtle quantitative axis gridlines (#E7E5E4 light / #292A30 dark)
+        const ticks = 5;
+        for (let i = 0; i <= ticks; i++) {{
+          const val = Math.round((maxVal / ticks) * i);
+          const x = padL + (val / maxVal) * plotW;
+          parts.push('<line x1="' + x.toFixed(1) + '" y1="' + padT + '" x2="' + x.toFixed(1) + '" y2="' + (padT + plotH) + '" stroke="' + tc.grid + '" stroke-width="1"/>');
+          parts.push('<text x="' + x.toFixed(1) + '" y="' + (H - 10) + '" fill="' + tc.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="10" text-anchor="middle">' + val + '</text>');
+        }}
+
+        const rowH = plotH / cats.length;
+        const barGroupH = Math.min(24, rowH * 0.74);
+        const singleBarH = Math.max(3.5, barGroupH / Math.max(1, docs.length));
+
+        cats.forEach(function (cat, rIdx) {{
+          const cy = padT + rIdx * rowH + rowH / 2;
+          parts.push('<text x="' + (padL - 10) + '" y="' + (cy + 3.5).toFixed(1) + '" fill="' + tc.textPrimary + '" font-family="DM Sans, sans-serif" font-size="11.5" text-anchor="end">' + escapeHtml(cat.label) + '</text>');
+          docs.forEach(function (d, dIdx) {{
+            const val = (d.counts && d.counts[cat.key]) || 0;
+            const bw = Math.max(2, (val / maxVal) * plotW);
+            const by = cy - barGroupH / 2 + dIdx * singleBarH;
+            const col = seriesColors[dIdx % seriesColors.length];
+            const isSelectedDoc = d.key === doc.key;
+            const opacity = isSelectedDoc ? "1" : "0.62";
+            const tip = d.patient_name + " (" + d.filename + ") — " + cat.label + ": " + val + " entries";
+            parts.push(
+              '<rect class="quant-bar" data-tip="' + escapeHtml(tip) + '" x="' + padL + '" y="' + by.toFixed(1) +
+              '" width="' + bw.toFixed(1) + '" height="' + Math.max(2.5, singleBarH - 1.2).toFixed(1) +
+              '" rx="2" fill="' + col + '" fill-opacity="' + opacity + '"/>'
+            );
+          }});
+        }});
+
+        svg.innerHTML = parts.join("");
+        bindChartHover(svg, "quant-chart-readout");
+        return;
+      }}
+
+      // Default Mode: Empirical Biomarkers & Vital Signs vs Upper Reference Limit (100%)
+      const items = (doc.quantitative_metrics || []).slice(0, 8);
+
+      if (items.length === 0) {{
+        svg.innerHTML = '<text x="360" y="140" fill="' + tc.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="12" text-anchor="middle">No numeric PQ observations in active document.</text>';
+        return;
+      }}
+
+      const maxPct = 160;
+      let parts = [];
+
+      [0, 40, 80, 100, 120, 160].forEach(function (pct) {{
+        const x = padL + (pct / maxPct) * plotW;
+        const isThreshold = pct === 100;
+        const stroke = isThreshold ? PALETTE.amber : tc.grid;
+        const dash = isThreshold ? ' stroke-dasharray="4 3"' : "";
+        parts.push('<line x1="' + x.toFixed(1) + '" y1="' + padT + '" x2="' + x.toFixed(1) + '" y2="' + (padT + plotH) + '" stroke="' + stroke + '" stroke-width="1"' + dash + '/>');
+        parts.push('<text x="' + x.toFixed(1) + '" y="' + (H - 10) + '" fill="' + (isThreshold ? PALETTE.amber : tc.textSecondary) + '" font-family="IBM Plex Mono, monospace" font-size="10" text-anchor="middle">' + pct + '%</text>');
+      }});
+
+      const rowH = plotH / items.length;
+      items.forEach(function (m, idx) {{
+        const cy = padT + idx * rowH + rowH / 2;
+        const barH = Math.min(15, rowH * 0.56);
+        const bw = Math.max(4, (Math.min(maxPct, m.norm_pct) / maxPct) * plotW);
+        const col = stateColor(m.state);
+
+        // Reference interval band (if low & high bounds exist)
+        if (m.ref_low !== null && m.ref_high !== null && m.ref_high > 0) {{
+          const rx1 = padL + ((m.ref_low / m.ref_high) * 100 / maxPct) * plotW;
+          const rx2 = padL + (100 / maxPct) * plotW;
+          parts.push(
+            '<rect x="' + rx1.toFixed(1) + '" y="' + (cy - barH * 0.72).toFixed(1) +
+            '" width="' + Math.max(2, rx2 - rx1).toFixed(1) + '" height="' + (barH * 1.44).toFixed(1) +
+            '" fill="' + PALETTE.teal + '" fill-opacity="0.10" rx="2"/>'
+          );
+        }}
+
+        const refTxt = (m.ref_low !== null && m.ref_high !== null)
+          ? " [Ref: " + m.ref_low + "–" + m.ref_high + " " + m.unit + "]"
+          : "";
+        const tip = m.full_label + " (LOINC " + m.code + "): " + m.value + " " + m.unit + refTxt + " · " + m.state.toUpperCase();
+
+        parts.push('<text x="' + (padL - 10) + '" y="' + (cy + 3.5).toFixed(1) + '" fill="' + tc.textPrimary + '" font-family="DM Sans, sans-serif" font-size="11.5" text-anchor="end">' + escapeHtml(m.label) + '</text>');
+        parts.push(
+          '<rect class="quant-bar" data-tip="' + escapeHtml(tip) + '" x="' + padL + '" y="' + (cy - barH / 2).toFixed(1) +
+          '" width="' + bw.toFixed(1) + '" height="' + barH.toFixed(1) + '" rx="3" fill="' + col + '"/>'
+        );
+        parts.push(
+          '<text x="' + (padL + bw + 6).toFixed(1) + '" y="' + (cy + 3.5).toFixed(1) +
+          '" fill="' + tc.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="10.5">' +
+          escapeHtml(m.value + " " + m.unit) + '</text>'
+        );
+      }});
+
+      svg.innerHTML = parts.join("");
+      bindChartHover(svg, "quant-chart-readout");
+    }}
+
+    function bindChartHover(svg, readoutId) {{
+      const readout = document.getElementById(readoutId);
+      svg.querySelectorAll(".quant-bar").forEach(function (el) {{
+        el.style.cursor = "pointer";
+        el.addEventListener("mouseenter", function () {{
+          if (readout) readout.textContent = el.getAttribute("data-tip") || "";
+          el.setAttribute("stroke", getThemeColors().textPrimary);
+          el.setAttribute("stroke-width", "1");
+        }});
+        el.addEventListener("mouseleave", function () {{
+          el.removeAttribute("stroke");
+        }});
+      }});
+    }}
+
+    // =========================================================================
+    // 5. SECTION x TERMINOLOGY CONCENTRATION HEATMAP (DESIGN.md Section 5)
+    //    Smooth transition: Surface -> Vibrant Teal (#0D9488) -> Vivid Indigo (#4F46E5) -> Deep Rose (#E11D48)
+    // =========================================================================
+    function hexToRgb(hex) {{
+      const clean = hex.replace("#", "");
+      return [
+        parseInt(clean.substring(0, 2), 16),
+        parseInt(clean.substring(2, 4), 16),
+        parseInt(clean.substring(4, 6), 16)
+      ];
+    }}
+
+    function lerpRgb(a, b, t) {{
+      const r = Math.round(a[0] + (b[0] - a[0]) * t);
+      const g = Math.round(a[1] + (b[1] - a[1]) * t);
+      const bl = Math.round(a[2] + (b[2] - a[2]) * t);
+      return "rgb(" + r + "," + g + "," + bl + ")";
+    }}
+
+    function heatmapRampColor(t, surfaceHex) {{
+      const c0 = hexToRgb(surfaceHex);
+      const c1 = hexToRgb(PALETTE.teal);
+      const c2 = hexToRgb(PALETTE.indigo);
+      const c3 = hexToRgb(PALETTE.rose);
+      if (t <= 0) return surfaceHex;
+      if (t <= 0.38) return lerpRgb(c0, c1, Math.max(0.22, t / 0.38));
+      if (t <= 0.72) return lerpRgb(c1, c2, (t - 0.38) / 0.34);
+      return lerpRgb(c2, c3, Math.min(1, (t - 0.72) / 0.28));
+    }}
+
+    function renderHeatmap() {{
+      const svg = document.getElementById("heatmap-svg");
+      const doc = getActiveDoc();
+      if (!svg || !doc || !doc.heatmap) return;
+      const tc = getThemeColors();
+
+      const rows = doc.heatmap.rows || [];
+      const cols = doc.heatmap.cols || [];
+      const cells = doc.heatmap.cells || [];
+
+      let maxCount = 1;
+      cells.forEach(function (r) {{
+        r.forEach(function (c) {{
+          if (c.count > maxCount) maxCount = c.count;
+        }});
+      }});
+
+      const W = 520, H = 280;
+      const padL = 118, padR = 14, padT = 32, padB = 12;
+      const cellW = (W - padL - padR) / Math.max(1, cols.length);
+      const cellH = (H - padT - padB) / Math.max(1, rows.length);
+
+      let parts = [];
+      cols.forEach(function (colName, cIdx) {{
+        const cx = padL + cIdx * cellW + cellW / 2;
+        const shortCol = colName === "SNOMED CT" ? "SNOMED" : (colName === "ICD-10-CM" ? "ICD-10" : colName);
+        parts.push(
+          '<text x="' + cx.toFixed(1) + '" y="21" fill="' + tc.textSecondary +
+          '" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="500" text-anchor="middle">' +
+          escapeHtml(shortCol) + '</text>'
+        );
+      }});
+
+      rows.forEach(function (rowName, rIdx) {{
+        const ry = padT + rIdx * cellH;
+        parts.push(
+          '<text x="' + (padL - 8) + '" y="' + (ry + cellH / 2 + 3.5).toFixed(1) +
+          '" fill="' + tc.textPrimary + '" font-family="DM Sans, sans-serif" font-size="11" text-anchor="end">' +
+          escapeHtml(rowName) + '</text>'
+        );
+
+        cols.forEach(function (colName, cIdx) {{
+          const cell = (cells[rIdx] && cells[rIdx][cIdx]) || {{ count: 0, examples: [] }};
+          const norm = cell.count === 0 ? 0 : Math.min(1, cell.count / maxCount);
+          const fill = heatmapRampColor(norm, tc.surface);
+          const cx = padL + cIdx * cellW;
+          const textFill = cell.count === 0 ? tc.textSecondary : (norm > 0.25 ? "#FFFFFF" : tc.textPrimary);
+          const exStr = cell.examples && cell.examples.length
+            ? cell.examples.join(" · ")
+            : "0 codes in this section";
+          const tip = rowName + " × " + colName + ": " + cell.count + " code(s) — " + exStr;
+
+          parts.push(
+            '<g class="hm-cell" data-tip="' + escapeHtml(tip) + '" style="cursor:pointer">' +
+            '<rect x="' + (cx + 1.5).toFixed(1) + '" y="' + (ry + 1.5).toFixed(1) +
+            '" width="' + Math.max(4, cellW - 3).toFixed(1) + '" height="' + Math.max(4, cellH - 3).toFixed(1) +
+            '" rx="4" fill="' + fill + '" stroke="' + tc.border + '" stroke-width="1"/>' +
+            '<text x="' + (cx + cellW / 2).toFixed(1) + '" y="' + (ry + cellH / 2 + 3.5).toFixed(1) +
+            '" fill="' + textFill + '" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="500" text-anchor="middle">' +
+            cell.count + '</text></g>'
+          );
+        }});
+      }});
+
+      svg.innerHTML = parts.join("");
+      const readout = document.getElementById("heatmap-readout");
+      svg.querySelectorAll(".hm-cell").forEach(function (g) {{
+        g.addEventListener("mouseenter", function () {{
+          if (readout) readout.textContent = g.getAttribute("data-tip") || "";
+          const rect = g.querySelector("rect");
+          if (rect) rect.setAttribute("stroke", tc.textPrimary);
+        }});
+        g.addEventListener("mouseleave", function () {{
+          const rect = g.querySelector("rect");
+          if (rect) rect.setAttribute("stroke", tc.border);
+        }});
+      }});
+    }}
+
+    // =========================================================================
+    // 6. INTERACTIVE RELATIONSHIP NODE MAP (SVG PAN & ZOOM, UNCLUTTERED SURFACE)
+    // =========================================================================
+    function renderRelationshipNodeMap() {{
+      const svg = document.getElementById("relationship-map-svg");
+      const doc = getActiveDoc();
+      if (!svg || !doc || !doc.relationship_graph) return;
+      const tc = getThemeColors();
+
+      const nodes = doc.relationship_graph.nodes || [];
+      const edges = doc.relationship_graph.edges || [];
+      const nodeMap = {{}};
+      nodes.forEach(function (n) {{ nodeMap[n.id] = n; }});
+
+      if (!nodeMap[state.graph.selectedNodeId] && nodes.length > 0) {{
+        state.graph.selectedNodeId = nodes[0].id;
+      }}
+
+      let edgeParts = [];
+      edges.forEach(function (e) {{
+        const s = nodeMap[e.source];
+        const t = nodeMap[e.target];
+        if (!s || !t) return;
+        const dash = e.kind === "INDICATED_FOR" ? ' stroke-dasharray="4 3"' : "";
+        const opacity = e.kind === "INDICATED_FOR" ? "0.75" : "0.38";
+        edgeParts.push(
+          '<line x1="' + s.x + '" y1="' + s.y + '" x2="' + t.x + '" y2="' + t.y +
+          '" stroke="' + e.color + '" stroke-opacity="' + opacity + '" stroke-width="1.5"' + dash + '/>'
+        );
+      }});
+
+      let nodeParts = [];
+      nodes.forEach(function (n) {{
+        const isRoot = n.ring === 0;
+        const isHub = n.ring === 1;
+        const r = isRoot ? 20 : (isHub ? 13 : 9);
+        const isSelected = n.id === state.graph.selectedNodeId;
+        const outerRing = isSelected
+          ? '<circle cx="' + n.x + '" cy="' + n.y + '" r="' + (r + 4) + '" fill="none" stroke="' + tc.textPrimary + '" stroke-width="1.25"/>'
+          : "";
+        const fontSize = isRoot ? "11.5" : (isHub ? "10.5" : "9.8");
+        const labelY = n.y + r + 12;
+        const subY = labelY + 11;
+
+        nodeParts.push(
+          '<g class="graph-node" data-node-id="' + escapeHtml(n.id) + '" style="cursor:pointer">' +
+          outerRing +
+          '<circle cx="' + n.x + '" cy="' + n.y + '" r="' + r + '" fill="' + n.color + '" fill-opacity="' + (isRoot ? "0.95" : "0.88") + '" stroke="' + tc.surface + '" stroke-width="1.5"/>' +
+          '<text x="' + n.x + '" y="' + labelY + '" fill="' + tc.textPrimary + '" font-family="DM Sans, sans-serif" font-size="' + fontSize + '" font-weight="' + (isHub || isRoot ? "600" : "500") + '" text-anchor="middle">' + escapeHtml(n.label) + '</text>' +
+          '<text x="' + n.x + '" y="' + subY + '" fill="' + tc.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="9" text-anchor="middle">' + escapeHtml(n.sublabel || "") + '</text>' +
+          '</g>'
+        );
+      }});
+
+      const tx = state.graph.panX.toFixed(1);
+      const ty = state.graph.panY.toFixed(1);
+      const sc = state.graph.zoom.toFixed(3);
+      svg.innerHTML = '<g id="graph-camera-group" transform="translate(' + tx + ',' + ty + ') scale(' + sc + ')">' +
+        edgeParts.join("") + nodeParts.join("") + '</g>';
+
+      document.getElementById("node-map-stats").textContent = nodes.length + " Nodes · " + edges.length + " Edges";
+      const selNode = nodeMap[state.graph.selectedNodeId];
+      if (selNode) {{
+        document.getElementById("node-map-readout").textContent = selNode.detail;
+      }}
+
+      svg.querySelectorAll(".graph-node").forEach(function (g) {{
+        g.addEventListener("click", function (ev) {{
+          ev.stopPropagation();
+          state.graph.selectedNodeId = g.getAttribute("data-node-id") || "patient_root";
+          renderRelationshipNodeMap();
+        }});
+      }});
+    }}
+
+    function updateGraphCameraTransform() {{
+      const g = document.getElementById("graph-camera-group");
+      if (g) {{
+        g.setAttribute(
+          "transform",
+          "translate(" + state.graph.panX.toFixed(1) + "," + state.graph.panY.toFixed(1) + ") scale(" + state.graph.zoom.toFixed(3) + ")"
+        );
+      }}
+    }}
+
+    function initGraphInteractions() {{
+      const svg = document.getElementById("relationship-map-svg");
+      if (!svg) return;
+
+      svg.addEventListener("mousedown", function (e) {{
+        state.graph.dragging = true;
+        state.graph.lastX = e.clientX;
+        state.graph.lastY = e.clientY;
+      }});
+      window.addEventListener("mousemove", function (e) {{
+        if (!state.graph.dragging) return;
+        const dx = e.clientX - state.graph.lastX;
+        const dy = e.clientY - state.graph.lastY;
+        state.graph.lastX = e.clientX;
+        state.graph.lastY = e.clientY;
+        state.graph.panX += dx * 1.1;
+        state.graph.panY += dy * 1.1;
+        updateGraphCameraTransform();
+      }});
+      window.addEventListener("mouseup", function () {{
+        state.graph.dragging = false;
+      }});
+      svg.addEventListener("wheel", function (e) {{
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.1 : 0.91;
+        state.graph.zoom = Math.min(2.6, Math.max(0.45, state.graph.zoom * factor));
+        updateGraphCameraTransform();
+      }}, {{ passive: false }});
+
+      document.getElementById("graph-zoom-in").addEventListener("click", function () {{
+        state.graph.zoom = Math.min(2.6, state.graph.zoom * 1.18);
+        updateGraphCameraTransform();
+      }});
+      document.getElementById("graph-zoom-out").addEventListener("click", function () {{
+        state.graph.zoom = Math.max(0.45, state.graph.zoom * 0.84);
+        updateGraphCameraTransform();
+      }});
+      document.getElementById("graph-reset-btn").addEventListener("click", function () {{
+        state.graph.panX = 0;
+        state.graph.panY = 0;
+        state.graph.zoom = 1.0;
+        updateGraphCameraTransform();
+      }});
+    }}
+
+    // =========================================================================
+    // 7. 3D STRUCTURAL DATA DIAGRAM (HARDWARE WEBGL + SOFTWARE PROJECTION FALLBACK)
+    // =========================================================================
+    function atomRoleHex(role) {{
+      if (role === "pharmacophore") return PALETTE.emerald;
+      if (role === "nitrogen") return PALETTE.indigo;
+      if (role === "oxygen") return PALETTE.rose;
+      if (role === "amber") return PALETTE.amber;
+      return PALETTE.teal;
+    }}
+
+    function hexToNormRgb(hex) {{
+      const c = hexToRgb(hex);
+      return [c[0] / 255, c[1] / 255, c[2] / 255];
+    }}
+
+    function init3DRenderer() {{
+      const canvas = document.getElementById("structural-3d-canvas");
+      if (!canvas) return;
+
+      // Attempt hardware WebGL initialization; gracefully fall back to 2D Software Projection
+      let gl = null;
+      try {{
+        gl = canvas.getContext("webgl", {{ antialias: true, alpha: true }}) ||
+             canvas.getContext("experimental-webgl", {{ antialias: true, alpha: true }});
+      }} catch (e) {{
+        gl = null;
+      }}
+
+      if (gl) {{
+        const vsLineSrc = [
+          "attribute vec3 aPos;",
+          "attribute vec3 aCol;",
+          "varying vec3 vCol;",
+          "void main() {{",
+          "  vCol = aCol;",
+          "  gl_Position = vec4(aPos, 1.0);",
+          "}}"
+        ].join("\\n");
+        const fsLineSrc = [
+          "precision mediump float;",
+          "varying vec3 vCol;",
+          "void main() {{",
+          "  gl_FragColor = vec4(vCol, 0.58);",
+          "}}"
+        ].join("\\n");
+
+        const vsPtSrc = [
+          "attribute vec3 aPos;",
+          "attribute vec3 aCol;",
+          "attribute float aSize;",
+          "varying vec3 vCol;",
+          "void main() {{",
+          "  vCol = aCol;",
+          "  gl_Position = vec4(aPos, 1.0);",
+          "  gl_PointSize = aSize;",
+          "}}"
+        ].join("\\n");
+        const fsPtSrc = [
+          "precision mediump float;",
+          "varying vec3 vCol;",
+          "void main() {{",
+          "  vec2 uv = gl_PointCoord * 2.0 - 1.0;",
+          "  float r2 = dot(uv, uv);",
+          "  if (r2 > 1.0) discard;",
+          "  float nz = sqrt(1.0 - r2);",
+          "  vec3 light = normalize(vec3(-0.35, -0.45, 0.82));",
+          "  float diff = max(0.28, dot(vec3(uv.x, uv.y, nz), light));",
+          "  float spec = pow(max(0.0, nz), 14.0) * 0.28;",
+          "  gl_FragColor = vec4(vCol * diff + vec3(spec), 1.0);",
+          "}}"
+        ].join("\\n");
+
+        function compileProgram(vsS, fsS) {{
+          const vs = gl.createShader(gl.VERTEX_SHADER);
+          gl.shaderSource(vs, vsS);
+          gl.compileShader(vs);
+          if (!gl.getShaderParameter(vs, gl.COMPILE_STATUS)) return null;
+          const fs = gl.createShader(gl.FRAGMENT_SHADER);
+          gl.shaderSource(fs, fsS);
+          gl.compileShader(fs);
+          if (!gl.getShaderParameter(fs, gl.COMPILE_STATUS)) return null;
+          const prog = gl.createProgram();
+          gl.attachShader(prog, vs);
+          gl.attachShader(prog, fs);
+          gl.linkProgram(prog);
+          return gl.getProgramParameter(prog, gl.LINK_STATUS) ? prog : null;
+        }}
+
+        const pLine = compileProgram(vsLineSrc, fsLineSrc);
+        const pPt = compileProgram(vsPtSrc, fsPtSrc);
+        if (pLine && pPt) {{
+          state.mol3d.webglSupported = true;
+          state.mol3d.gl = gl;
+          state.mol3d.programLine = pLine;
+          state.mol3d.programPoint = pPt;
+          state.mol3d.useSoftwareFallback = false;
+        }} else {{
+          state.mol3d.webglSupported = false;
+          state.mol3d.useSoftwareFallback = true;
+        }}
+      }} else {{
+        state.mol3d.webglSupported = false;
+        state.mol3d.useSoftwareFallback = true;
+      }}
+
+      updateRendererButtons();
+
+      // Mouse rotation, wheel zoom, and atom hover inspection
+      canvas.addEventListener("mousedown", function (e) {{
+        state.mol3d.dragging = true;
+        state.mol3d.lastX = e.clientX;
+        state.mol3d.lastY = e.clientY;
+      }});
+      window.addEventListener("mousemove", function (e) {{
+        if (state.mol3d.dragging) {{
+          const dx = e.clientX - state.mol3d.lastX;
+          const dy = e.clientY - state.mol3d.lastY;
+          state.mol3d.lastX = e.clientX;
+          state.mol3d.lastY = e.clientY;
+          state.mol3d.rotY += dx * 0.011;
+          state.mol3d.rotX = Math.max(-1.45, Math.min(1.45, state.mol3d.rotX + dy * 0.011));
+          draw3DScene();
+          return;
+        }}
+        // Hover inspection in canvas space
+        const rect = canvas.getBoundingClientRect();
+        if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) return;
+        const mx = ((e.clientX - rect.left) / rect.width) * canvas.width;
+        const my = ((e.clientY - rect.top) / rect.height) * canvas.height;
+        let hit = null;
+        for (let i = state.mol3d.projectedAtoms.length - 1; i >= 0; i--) {{
+          const pa = state.mol3d.projectedAtoms[i];
+          const d2 = (mx - pa.sx) * (mx - pa.sx) + (my - pa.sy) * (my - pa.sy);
+          if (d2 <= (pa.radius + 5) * (pa.radius + 5)) {{
+            hit = pa;
+            break;
+          }}
+        }}
+        if (hit !== state.mol3d.hoveredAtom) {{
+          state.mol3d.hoveredAtom = hit;
+          updateMoleculeReadout();
+        }}
+      }});
+      window.addEventListener("mouseup", function () {{
+        state.mol3d.dragging = false;
+      }});
+      canvas.addEventListener("wheel", function (e) {{
+        e.preventDefault();
+        const f = e.deltaY < 0 ? 1.09 : 0.92;
+        state.mol3d.zoom = Math.max(0.55, Math.min(2.2, state.mol3d.zoom * f));
+        draw3DScene();
+      }}, {{ passive: false }});
+
+      document.getElementById("toggle-spin-btn").addEventListener("click", function (ev) {{
+        state.mol3d.autoSpin = !state.mol3d.autoSpin;
+        ev.currentTarget.classList.toggle("active", state.mol3d.autoSpin);
+      }});
+
+      document.getElementById("toggle-renderer-btn").addEventListener("click", function () {{
+        if (!state.mol3d.webglSupported) return;
+        state.mol3d.useSoftwareFallback = !state.mol3d.useSoftwareFallback;
+        // Recreate canvas element cleanly when switching context type between WebGL and 2D Software Projection
+        swapCanvasForRendererMode();
+        updateRendererButtons();
+        draw3DScene();
+      }});
+
+      requestAnimationFrame(tick3DSpin);
+    }}
+
+    function swapCanvasForRendererMode() {{
+      const oldCanvas = document.getElementById("structural-3d-canvas");
+      if (!oldCanvas || !oldCanvas.parentNode) return;
+      const fresh = oldCanvas.cloneNode(false);
+      oldCanvas.parentNode.replaceChild(fresh, oldCanvas);
+      state.mol3d.gl = null;
+      if (!state.mol3d.useSoftwareFallback) {{
+        initWebGLOnCanvas(fresh);
+      }}
+      bindCanvasEventsOnly(fresh);
+    }}
+
+    function initWebGLOnCanvas(canvas) {{
+      let gl = null;
+      try {{
+        gl = canvas.getContext("webgl", {{ antialias: true, alpha: true }});
+      }} catch (e) {{ gl = null; }}
+      if (!gl) {{
+        state.mol3d.useSoftwareFallback = true;
+        return;
+      }}
+      const vsL = "attribute vec3 aPos; attribute vec3 aCol; varying vec3 vCol; void main(){{vCol=aCol;gl_Position=vec4(aPos,1.0);}}";
+      const fsL = "precision mediump float; varying vec3 vCol; void main(){{gl_FragColor=vec4(vCol,0.58);}}";
+      const vsP = "attribute vec3 aPos; attribute vec3 aCol; attribute float aSize; varying vec3 vCol; void main(){{vCol=aCol;gl_Position=vec4(aPos,1.0);gl_PointSize=aSize;}}";
+      const fsP = "precision mediump float; varying vec3 vCol; void main(){{vec2 uv=gl_PointCoord*2.0-1.0; float r2=dot(uv,uv); if(r2>1.0)discard; float nz=sqrt(1.0-r2); vec3 l=normalize(vec3(-0.35,-0.45,0.82)); float d=max(0.28,dot(vec3(uv.x,uv.y,nz),l)); float s=pow(max(0.0,nz),14.0)*0.28; gl_FragColor=vec4(vCol*d+vec3(s),1.0);}}";
+      function comp(v, f) {{
+        const vs = gl.createShader(gl.VERTEX_SHADER); gl.shaderSource(vs, v); gl.compileShader(vs);
+        const fs = gl.createShader(gl.FRAGMENT_SHADER); gl.shaderSource(fs, f); gl.compileShader(fs);
+        const p = gl.createProgram(); gl.attachShader(p, vs); gl.attachShader(p, fs); gl.linkProgram(p);
+        return p;
+      }}
+      state.mol3d.gl = gl;
+      state.mol3d.programLine = comp(vsL, fsL);
+      state.mol3d.programPoint = comp(vsP, fsP);
+    }}
+
+    function bindCanvasEventsOnly(canvas) {{
+      canvas.addEventListener("mousedown", function (e) {{
+        state.mol3d.dragging = true;
+        state.mol3d.lastX = e.clientX;
+        state.mol3d.lastY = e.clientY;
+      }});
+      canvas.addEventListener("wheel", function (e) {{
+        e.preventDefault();
+        state.mol3d.zoom = Math.max(0.55, Math.min(2.2, state.mol3d.zoom * (e.deltaY < 0 ? 1.09 : 0.92)));
+        draw3DScene();
+      }}, {{ passive: false }});
+    }}
+
+    function updateRendererButtons() {{
+      const btn = document.getElementById("toggle-renderer-btn");
+      const isSw = state.mol3d.useSoftwareFallback || !state.mol3d.webglSupported;
+      if (btn) {{
+        btn.textContent = isSw ? "Software 2D" : "WebGL 3D";
+        btn.disabled = !state.mol3d.webglSupported;
+      }}
+    }}
+
+    function populateMoleculeSelector() {{
+      const doc = getActiveDoc();
+      const sel = document.getElementById("molecule-selector");
+      if (!doc || !sel) return;
+      const mols = BUNDLE.molecules || {{}};
+      const ids = (doc.active_molecules && doc.active_molecules.length)
+        ? doc.active_molecules
+        : Object.keys(mols);
+
+      // Preserve current activeId if still relevant, else switch to first active compound for this patient
+      if (!state.mol3d.activeId || ids.indexOf(state.mol3d.activeId) === -1) {{
+        state.mol3d.activeId = ids[0];
+      }}
+
+      sel.innerHTML = ids.map(function (id) {{
+        const m = mols[id];
+        if (!m) return "";
+        const selected = id === state.mol3d.activeId ? " selected" : "";
+        return '<option value="' + escapeHtml(id) + '"' + selected + '>' +
+          escapeHtml(m.name + " [" + m.rxnorm + "]") + '</option>';
+      }}).join("");
+
+      updateMoleculeReadout();
+    }}
+
+    function updateMoleculeReadout() {{
+      const m = (BUNDLE.molecules || {{}})[state.mol3d.activeId];
+      const readout = document.getElementById("molecule-readout");
+      if (!m || !readout) return;
+      if (state.mol3d.hoveredAtom) {{
+        readout.textContent = m.name + " (" + m.formula + ") · Node: " + state.mol3d.hoveredAtom.label;
+      }} else {{
+        readout.textContent = m.name + " (" + m.formula + ") — " + m.clinical_role;
+      }}
+    }}
+
+    function projectMolecule(mol, width, height) {{
+      const atoms = mol.atoms || [];
+      let cx = 0, cy = 0, cz = 0;
+      atoms.forEach(function (a) {{ cx += a.x; cy += a.y; cz += a.z; }});
+      const n = Math.max(1, atoms.length);
+      cx /= n; cy /= n; cz /= n;
+
+      let maxR = 1.5;
+      atoms.forEach(function (a) {{
+        const dx = a.x - cx, dy = a.y - cy, dz = a.z - cz;
+        const r = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        if (r > maxR) maxR = r;
+      }});
+
+      const cosY = Math.cos(state.mol3d.rotY), sinY = Math.sin(state.mol3d.rotY);
+      const cosX = Math.cos(state.mol3d.rotX), sinX = Math.sin(state.mol3d.rotX);
+      const scale = (Math.min(width, height) * 0.36 * state.mol3d.zoom) / maxR;
+      const fov = 5.5;
+
+      return atoms.map(function (a, idx) {{
+        const x0 = (a.x - cx) / maxR;
+        const y0 = (a.y - cy) / maxR;
+        const z0 = (a.z - cz) / maxR;
+
+        // Rotate Y then X
+        const x1 = x0 * cosY + z0 * sinY;
+        const z1 = -x0 * sinY + z0 * cosY;
+        const y2 = y0 * cosX - z1 * sinX;
+        const z2 = y0 * sinX + z1 * cosX;
+
+        const persp = fov / (fov - z2 * 1.35);
+        const sx = width / 2 + x1 * maxR * scale * persp;
+        const sy = height / 2 - y2 * maxR * scale * persp;
+        const hex = atomRoleHex(a.role);
+        const baseRad = a.el.length > 1 ? 10.5 : (a.el === "C" ? 8.2 : 9.4);
+
+        return {{
+          idx: idx,
+          el: a.el,
+          label: a.label,
+          hex: hex,
+          sx: sx,
+          sy: sy,
+          z: z2,
+          ndcX: (sx / width) * 2 - 1,
+          ndcY: 1 - (sy / height) * 2,
+          ndcZ: -z2 * 0.45,
+          radius: Math.max(5, baseRad * persp * Math.sqrt(state.mol3d.zoom))
+        }};
+      }});
+    }}
+
+    function draw3DScene() {{
+      const canvas = document.getElementById("structural-3d-canvas");
+      const mol = (BUNDLE.molecules || {{}})[state.mol3d.activeId];
+      if (!canvas || !mol) return;
+
+      const W = canvas.width;
+      const H = canvas.height;
+      const proj = projectMolecule(mol, W, H);
+      state.mol3d.projectedAtoms = proj.slice().sort(function (a, b) {{ return a.z - b.z; }});
+
+      const useSw = state.mol3d.useSoftwareFallback || !state.mol3d.webglSupported || !state.mol3d.gl;
+
+      if (!useSw) {{
+        const gl = state.mol3d.gl;
+        gl.viewport(0, 0, W, H);
+        gl.clearColor(0, 0, 0, 0);
+        gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+        gl.enable(gl.BLEND);
+        gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+        // Draw covalent / structural bonds
+        const bonds = mol.bonds || [];
+        const lineVerts = [];
+        const lineCols = [];
+        bonds.forEach(function (b) {{
+          const pA = proj[b[0]];
+          const pB = proj[b[1]];
+          if (!pA || !pB) return;
+          const cA = hexToNormRgb(pA.hex);
+          const cB = hexToNormRgb(pB.hex);
+          const order = b[2] || 1;
+          const offsets = order === 2 ? [-0.012, 0.012] : [0.0];
+          offsets.forEach(function (off) {{
+            lineVerts.push(pA.ndcX + off, pA.ndcY + off, pA.ndcZ, pB.ndcX + off, pB.ndcY + off, pB.ndcZ);
+            lineCols.push(cA[0], cA[1], cA[2], cB[0], cB[1], cB[2]);
+          }});
+        }});
+
+        if (lineVerts.length > 0) {{
+          gl.useProgram(state.mol3d.programLine);
+          const posBuf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, posBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineVerts), gl.STREAM_DRAW);
+          const aPos = gl.getAttribLocation(state.mol3d.programLine, "aPos");
+          gl.enableVertexAttribArray(aPos);
+          gl.vertexAttribPointer(aPos, 3, gl.FLOAT, false, 0, 0);
+
+          const colBuf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, colBuf);
+          gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(lineCols), gl.STREAM_DRAW);
+          const aCol = gl.getAttribLocation(state.mol3d.programLine, "aCol");
+          gl.enableVertexAttribArray(aCol);
+          gl.vertexAttribPointer(aCol, 3, gl.FLOAT, false, 0, 0);
+
+          gl.lineWidth(2.0);
+          gl.drawArrays(gl.LINES, 0, lineVerts.length / 3);
+          gl.deleteBuffer(posBuf);
+          gl.deleteBuffer(colBuf);
+        }}
+
+        // Back-to-front shaded atom spheres via WebGL point sprites
+        const sorted = state.mol3d.projectedAtoms;
+        const ptVerts = [], ptCols = [], ptSizes = [];
+        sorted.forEach(function (p) {{
+          ptVerts.push(p.ndcX, p.ndcY, p.ndcZ);
+          const rgb = hexToNormRgb(p.hex);
+          ptCols.push(rgb[0], rgb[1], rgb[2]);
+          ptSizes.push(p.radius * 2.15);
+        }});
+
+        gl.useProgram(state.mol3d.programPoint);
+        const pBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, pBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptVerts), gl.STREAM_DRAW);
+        const locP = gl.getAttribLocation(state.mol3d.programPoint, "aPos");
+        gl.enableVertexAttribArray(locP);
+        gl.vertexAttribPointer(locP, 3, gl.FLOAT, false, 0, 0);
+
+        const cBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, cBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptCols), gl.STREAM_DRAW);
+        const locC = gl.getAttribLocation(state.mol3d.programPoint, "aCol");
+        gl.enableVertexAttribArray(locC);
+        gl.vertexAttribPointer(locC, 3, gl.FLOAT, false, 0, 0);
+
+        const sBuf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, sBuf);
+        gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(ptSizes), gl.STREAM_DRAW);
+        const locS = gl.getAttribLocation(state.mol3d.programPoint, "aSize");
+        gl.enableVertexAttribArray(locS);
+        gl.vertexAttribPointer(locS, 1, gl.FLOAT, false, 0, 0);
+
+        gl.drawArrays(gl.POINTS, 0, sorted.length);
+        gl.deleteBuffer(pBuf);
+        gl.deleteBuffer(cBuf);
+        gl.deleteBuffer(sBuf);
+        return;
+      }}
+
+      // Software 2D Perspective Projection Fallback
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return;
+      const tc = getThemeColors();
+      ctx.clearRect(0, 0, W, H);
+
+      (mol.bonds || []).forEach(function (b) {{
+        const pA = proj[b[0]];
+        const pB = proj[b[1]];
+        if (!pA || !pB) return;
+        const dx = pB.sx - pA.sx, dy = pB.sy - pA.sy;
+        const len = Math.max(1, Math.sqrt(dx * dx + dy * dy));
+        const nx = (-dy / len) * 2.6, ny = (dx / len) * 2.6;
+        const offsets = b[2] === 2 ? [-1, 1] : [0];
+        offsets.forEach(function (k) {{
+          ctx.beginPath();
+          ctx.moveTo(pA.sx + nx * k, pA.sy + ny * k);
+          ctx.lineTo(pB.sx + nx * k, pB.sy + ny * k);
+          ctx.strokeStyle = pA.hex;
+          ctx.globalAlpha = 0.52;
+          ctx.lineWidth = 2.0;
+          ctx.stroke();
+        }});
+      }});
+      ctx.globalAlpha = 1.0;
+
+      state.mol3d.projectedAtoms.forEach(function (p) {{
+        ctx.beginPath();
+        ctx.arc(p.sx, p.sy, p.radius, 0, Math.PI * 2);
+        ctx.fillStyle = p.hex;
+        ctx.fill();
+        ctx.lineWidth = 1.25;
+        ctx.strokeStyle = tc.surface;
+        ctx.stroke();
+
+        ctx.fillStyle = "#FFFFFF";
+        ctx.font = "600 9.5px 'IBM Plex Mono', monospace";
+        ctx.textAlign = "center";
+        ctx.textBaseline = "middle";
+        ctx.fillText(p.el, p.sx, p.sy + 0.5);
+      }});
+    }}
+
+    function tick3DSpin() {{
+      if (state.mol3d.autoSpin && !state.mol3d.dragging) {{
+        state.mol3d.rotY += 0.0065;
+        draw3DScene();
+      }}
+      requestAnimationFrame(tick3DSpin);
+    }}
+
+    // =========================================================================
+    // 8. EMPIRICAL CLINICAL RECORDS, VALIDATION & PROVENANCE TABLES
+    // =========================================================================
+    function renderBadgeHtml(label, st) {{
+      return '<span class="status-token ' + escapeHtml(st || "") + '">' + escapeHtml(label) + '</span>';
+    }}
+
+    function renderClinicalLedger() {{
+      const doc = getActiveDoc();
+      if (!doc || !doc.clinical_tables) return;
+      const head = document.getElementById("clinical-ledger-head");
+      const body = document.getElementById("clinical-ledger-body");
+      const countEl = document.getElementById("clinical-ledger-count");
+      const tab = state.ledgerTab;
+      const rows = doc.clinical_tables[tab] || [];
+
+      countEl.textContent = rows.length + " Record" + (rows.length === 1 ? "" : "s");
+      countEl.className = "status-token " + (rows.length > 0 ? "nominal" : "");
+
+      if (tab === "medications") {{
+        head.innerHTML = "<tr><th>Medication</th><th>Code</th><th>Dose</th><th>Route &amp; Schedule</th><th>State</th></tr>";
+        body.innerHTML = rows.length ? rows.map(function (r) {{
+          return "<tr>" +
+            '<td class="prose-cell">' + escapeHtml(r.name) + "</td>" +
+            "<td>" + escapeHtml(r.system + " " + r.code) + "</td>" +
+            "<td>" + escapeHtml(r.dose) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.route + " · " + r.schedule) + "</td>" +
+            "<td>" + renderBadgeHtml(r.status, r.state) + "</td></tr>";
+        }}).join("") : '<tr><td colspan="5">No structured medication entries in active document.</td></tr>';
+      }} else if (tab === "allergies") {{
+        head.innerHTML = "<tr><th>Substance</th><th>Code</th><th>Reaction</th><th>Severity</th><th>Onset</th></tr>";
+        body.innerHTML = rows.length ? rows.map(function (r) {{
+          return "<tr>" +
+            '<td class="prose-cell">' + escapeHtml(r.substance) + "</td>" +
+            "<td>" + escapeHtml(r.system + " " + r.code) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.reaction) + "</td>" +
+            "<td>" + renderBadgeHtml(r.severity, r.state) + "</td>" +
+            "<td>" + escapeHtml(r.onset) + "</td></tr>";
+        }}).join("") : '<tr><td colspan="5">No structured allergy entries in active document.</td></tr>';
+      }} else if (tab === "problems") {{
+        head.innerHTML = "<tr><th>Condition / Diagnosis</th><th>SNOMED CT</th><th>ICD-10-CM Crosswalk</th><th>Onset</th><th>State</th></tr>";
+        body.innerHTML = rows.length ? rows.map(function (r) {{
+          return "<tr>" +
+            '<td class="prose-cell">' + escapeHtml(r.condition) + "</td>" +
+            "<td>" + escapeHtml(r.snomed) + "</td>" +
+            "<td>" + escapeHtml(r.crosswalk) + "</td>" +
+            "<td>" + escapeHtml(r.onset) + "</td>" +
+            "<td>" + renderBadgeHtml(r.status, r.state) + "</td></tr>";
+        }}).join("") : '<tr><td colspan="5">No structured problem entries in active document.</td></tr>';
+      }} else if (tab === "observations") {{
+        head.innerHTML = "<tr><th>Type</th><th>Observation / Assay</th><th>LOINC</th><th>Result</th><th>Ref Interval</th></tr>";
+        body.innerHTML = rows.length ? rows.map(function (r) {{
+          return "<tr>" +
+            "<td>" + renderBadgeHtml(r.domain, r.state) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.name) + "</td>" +
+            "<td>" + escapeHtml(r.loinc) + "</td>" +
+            "<td>" + escapeHtml(r.value) + "</td>" +
+            "<td>" + escapeHtml(r.range) + "</td></tr>";
+        }}).join("") : '<tr><td colspan="5">No vital sign or laboratory observations in active document.</td></tr>';
+      }} else {{
+        head.innerHTML = "<tr><th>Category</th><th>Clinical Activity</th><th>Terminology Code</th><th>Detail</th><th>Date</th></tr>";
+        body.innerHTML = rows.length ? rows.map(function (r) {{
+          return "<tr>" +
+            "<td>" + renderBadgeHtml(r.kind, r.state) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.name) + "</td>" +
+            "<td>" + escapeHtml(r.code) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.detail) + "</td>" +
+            "<td>" + escapeHtml(r.date) + "</td></tr>";
+        }}).join("") : '<tr><td colspan="5">No procedures, immunizations, or encounters in active document.</td></tr>';
+      }}
+    }}
+
+    function renderValidationAndProvenance() {{
+      const doc = getActiveDoc();
+      if (!doc) return;
+
+      const vTok = document.getElementById("validation-overall-token");
+      if (doc.conformance === "PASS") {{
+        vTok.className = "status-token passing";
+        vTok.textContent = "5 / 5 CHECKS PASSED";
+      }} else if (doc.conformance === "WARN") {{
+        vTok.className = "status-token warning";
+        vTok.textContent = doc.warn_count + " CONFORMANCE WARNING(S)";
+      }} else {{
+        vTok.className = "status-token critical";
+        vTok.textContent = doc.crit_count + " CRITICAL · " + doc.warn_count + " WARN";
+      }}
+
+      const vBody = document.getElementById("validation-table-body");
+      vBody.innerHTML = (doc.validation_records || []).map(function (vr) {{
+        const cls = vr.status === "PASS" ? "passing" : (vr.status === "WARN" ? "warning" : "critical");
+        return "<tr>" +
+          '<td class="prose-cell"><div>' + escapeHtml(vr.check) + '</div><div class="mono" style="font-size:10.5px;color:var(--text-secondary)">' + escapeHtml(vr.xpath) + "</div></td>" +
+          "<td>" + renderBadgeHtml(vr.status, cls) + "</td>" +
+          '<td class="prose-cell">' + escapeHtml(vr.detail) + "</td></tr>";
+      }}).join("");
+
+      const pBody = document.getElementById("provenance-table-body");
+      pBody.innerHTML = (doc.provenance_records || []).map(function (pr) {{
+        return "<tr>" +
+          "<td>" + escapeHtml(pr.role) + "</td>" +
+          '<td class="prose-cell">' + escapeHtml(pr.actor) + "</td>" +
+          "<td>" + escapeHtml(pr.identifier) + "</td>" +
+          "<td>" + escapeHtml(pr.xpath) + "</td></tr>";
+      }}).join("");
+    }}
+
+    // =========================================================================
+    // 9. C-CDA TO JSON MAPPING INSPECTOR, SEARCH & TERMINOLOGY MATRIX
+    // =========================================================================
+    function renderMappingInspector() {{
+      const doc = getActiveDoc();
+      const sections = BUNDLE.mapping_sections || [];
+      if (!doc || !sections.length) return;
+
+      const q = state.searchQuery.trim();
+      const qLow = q.toLowerCase();
+
+      const dualCode = document.getElementById("dual-code-workspace");
+      const rulesContainer = document.getElementById("mapping-rules-container");
+      const vocabContainer = document.getElementById("vocab-matrix-container");
+      const metaBar = document.getElementById("domain-meta-bar");
+
+      if (state.mapTab === "vocabulary_matrix") {{
+        dualCode.classList.add("hidden");
+        rulesContainer.classList.add("hidden");
+        vocabContainer.classList.remove("hidden");
+
+        metaBar.innerHTML =
+          '<div><strong>Standard Clinical Terminologies &amp; OID Registry</strong> — Live code counts extracted from <span class="mono">' +
+          escapeHtml(doc.filename) + '</span></div>' +
+          '<div class="mono">' + doc.total_resolved_codes + ' Total Resolved Concepts</div>';
+
+        const vBody = document.getElementById("vocab-matrix-body");
+        vBody.innerHTML = (doc.code_systems || []).map(function (cs) {{
+          const cnt = (cs.codes || []).length;
+          const stClass = cnt > 0 ? "passing" : "";
+          const codeListHtml = cnt > 0
+            ? cs.codes.map(function (c) {{ return '<span class="status-token" style="margin:2px 4px 2px 0;color:var(--text-primary)">' + highlightText(escapeHtml(c), q) + "</span>"; }}).join("")
+            : '<span style="color:var(--text-secondary)">0 occurrences in active file</span>';
+          return "<tr>" +
+            '<td style="font-weight:600">' + escapeHtml(cs.name) + "</td>" +
+            "<td>" + escapeHtml(cs.oid) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(cs.category) + "</td>" +
+            "<td>" + renderBadgeHtml(cnt + " Resolved", stClass) + "</td>" +
+            '<td class="prose-cell">' + codeListHtml + "</td></tr>";
+        }}).join("");
+        return;
+      }}
+
+      dualCode.classList.remove("hidden");
+      rulesContainer.classList.remove("hidden");
+      vocabContainer.classList.add("hidden");
+
+      const sec = sections.find(function (s) {{ return s.id === state.mapTab; }}) || sections[0];
+      const isFull = sec.id === "full_files";
+
+      function getLiveJsonForSection(d, secId) {{
+        const pd = d.parsed_data || {{}};
+        const secs = pd.sections || {{}};
+        if (secId === "full_files") return JSON.stringify(pd, null, 2);
+        if (secId === "header_demographics") return JSON.stringify({{ document_meta: pd.document_meta, patient: pd.patient }}, null, 2);
+        if (secId === "allergies") return JSON.stringify(secs.allergies || {{ info: "No allergies section in active document" }}, null, 2);
+        if (secId === "medications") return JSON.stringify(secs.medications || secs.discharge_medications || {{ info: "No medications section" }}, null, 2);
+        if (secId === "problems") return JSON.stringify(secs.problems || secs.discharge_diagnoses || {{ info: "No problems section" }}, null, 2);
+        if (secId === "vital_signs") return JSON.stringify(secs.vital_signs || {{ info: "No vital signs section" }}, null, 2);
+        if (secId === "results") return JSON.stringify(secs.results || {{ info: "No lab results section" }}, null, 2);
+        if (secId === "immunizations") return JSON.stringify(secs.immunizations || {{ info: "No immunizations section" }}, null, 2);
+        if (secId === "encounters_procedures") return JSON.stringify({{ encounters: secs.encounters || null, procedures: secs.procedures || null }}, null, 2);
+        if (secId === "social_history_plan") {{
+          const narrativeKeys = ["social_history", "plan_of_care", "assessment_and_plan", "hospital_course", "hospital_discharge_instructions", "reason_for_referral", "custom_unregistered_telehealth_notes"];
+          const out = {{}};
+          narrativeKeys.forEach(function (k) {{ if (secs[k]) out[k] = secs[k]; }});
+          return JSON.stringify(out, null, 2);
+        }}
+        return JSON.stringify(pd, null, 2);
+      }}
+
+      const xmlSource = isFull ? doc.raw_xml : sec.xml_snippet;
+      const jsonSource = (isFull || state.useLiveJsonSlice)
+        ? getLiveJsonForSection(doc, sec.id)
+        : sec.json_snippet;
+
+      document.getElementById("json-pane-label").textContent =
+        (isFull || state.useLiveJsonSlice)
+          ? "Parsed JSON — " + doc.filename
+          : "Reference JSON";
+
+      metaBar.innerHTML =
+        '<div><strong>' + escapeHtml(sec.title) + '</strong> — ' + escapeHtml(sec.description) + '</div>' +
+        '<div class="mono">LOINC: ' + escapeHtml(isFull ? doc.doc_loinc : sec.loinc) +
+        ' · Template: ' + escapeHtml(isFull ? doc.filename : sec.cda_template) + '</div>';
+
+      const xmlEsc = escapeHtml(xmlSource);
+      const jsonEsc = escapeHtml(jsonSource);
+      document.querySelector("#xml-code-pre code").innerHTML = highlightText(xmlEsc, q);
+      document.querySelector("#json-code-pre code").innerHTML = highlightText(jsonEsc, q);
+
+      // Filter conversion rules across all sections if search query is active, otherwise show active section
+      let fieldsToRender = sec.fields || [];
+      if (qLow) {{
+        fieldsToRender = [];
+        sections.forEach(function (s) {{
+          (s.fields || []).forEach(function (f) {{
+            const hay = (f.xml_path + " " + f.json_path + " " + f.data_type + " " + f.code_system + " " + f.description + " " + f.rules).toLowerCase();
+            if (hay.indexOf(qLow) !== -1) {{
+              fieldsToRender.push(f);
+            }}
+          }});
+        }});
+      }}
+
+      document.getElementById("mapping-field-count").textContent =
+        fieldsToRender.length + " Rule" + (fieldsToRender.length === 1 ? "" : "s");
+
+      const rBody = document.getElementById("mapping-rules-body");
+      if (fieldsToRender.length === 0) {{
+        rBody.innerHTML = '<tr><td colspan="5" class="prose-cell">No XPath or JSON transformation rules matched query "' + escapeHtml(q) + '".</td></tr>';
+      }} else {{
+        rBody.innerHTML = fieldsToRender.map(function (f) {{
+          return "<tr>" +
+            '<td style="color:var(--viz-teal)">' + highlightText(escapeHtml(f.xml_path), q) + "</td>" +
+            '<td style="color:var(--viz-emerald)">' + highlightText(escapeHtml(f.json_path), q) + "</td>" +
+            "<td>" + escapeHtml(f.data_type) + "</td>" +
+            "<td>" + highlightText(escapeHtml(f.code_system), q) + "</td>" +
+            '<td class="prose-cell"><div>' + highlightText(escapeHtml(f.description), q) +
+            '</div><div style="color:var(--text-secondary);font-size:11.5px;margin-top:2px">Rule: ' +
+            highlightText(escapeHtml(f.rules), q) + "</div></td></tr>";
+        }}).join("");
+      }}
+
+      // Update search hit counter badge
+      const badge = document.getElementById("search-hit-badge");
+      if (!q) {{
+        badge.classList.add("hidden");
+      }} else {{
+        const re = new RegExp(escapeRegExp(escapeHtml(q)), "gi");
+        const xHits = (xmlEsc.match(re) || []).length;
+        const jHits = (jsonEsc.match(re) || []).length;
+        const total = xHits + jHits + fieldsToRender.length;
+        badge.classList.remove("hidden");
+        badge.className = "search-badge " + (total > 0 ? "has-hits" : "no-hits");
+        badge.textContent = String(total);
+      }}
+    }}
+
+    // =========================================================================
+    // 10. INCREMENTAL LIVE UPDATE ENGINE, CLIENT XML PARSER & SSE STREAMING
+    //     Preserves scroll position, active tabs, SVG pan/zoom, and 3D camera!
+    // =========================================================================
+    function refreshAllViewsPreserveViewport() {{
+      renderTelemetryStrip();
+      renderQuantitativeChart();
+      renderHeatmap();
+      renderRelationshipNodeMap();
+      populateMoleculeSelector();
+      draw3DScene();
+      renderClinicalLedger();
+      renderValidationAndProvenance();
+      renderMappingInspector();
+    }}
+
+    function populateDocumentSelector() {{
+      const sel = document.getElementById("doc-selector");
+      if (!sel) return;
+      const docs = BUNDLE.documents || [];
+      sel.innerHTML = docs.map(function (d) {{
+        const selected = d.key === state.activeDocKey ? " selected" : "";
+        return '<option value="' + escapeHtml(d.key) + '"' + selected + '>' +
+          escapeHtml(d.patient_name + " — " + d.filename) + '</option>';
+      }}).join("");
+    }}
+
+    // Public incremental update hook for SSE or embedded webview host messaging
+    window.applyLiveDashboardUpdate = function (payload) {{
+      if (!payload || typeof payload !== "object") return;
+      if (Array.isArray(payload.documents) && payload.documents.length > 0) {{
+        BUNDLE.documents = payload.documents;
+        if (payload.active_doc_key) state.activeDocKey = payload.active_doc_key;
+      }} else if (payload.key && payload.patient_name) {{
+        const idx = (BUNDLE.documents || []).findIndex(function (d) {{ return d.key === payload.key; }});
+        if (idx >= 0) BUNDLE.documents[idx] = payload;
+        else BUNDLE.documents.unshift(payload);
+        state.activeDocKey = payload.key;
+      }}
+      populateDocumentSelector();
+      refreshAllViewsPreserveViewport();
+    }};
+
+    // Client-side lightweight C-CDA XML / JSON loader for offline local file inspection
+    function parseUploadedFile(filename, content) {{
+      if (filename.toLowerCase().endsWith(".json")) {{
+        const parsed = JSON.parse(content);
+        const pat = parsed.patient || {{}};
+        const sum = parsed.summary || {{}};
+        const pName = (pat.name || {{}}).full_name || sum.patient_name || "Loaded JSON Patient";
+        const pDob = pat.birth_time || sum.date_of_birth || "Unspecified";
+        const pGender = (pat.gender || {{}}).display_name || sum.gender || "Unspecified";
+        const pIds = pat.ids || [];
+        const pMrn = (pIds[0] && pIds[0].extension) || "Unspecified";
+        const newDoc = Object.assign({{}}, getActiveDoc(), {{
+          key: filename,
+          filename: filename,
+          patient_name: pName,
+          dob: pDob,
+          gender: pGender,
+          mrn: pMrn,
+          doc_title: (parsed.document_meta || {{}}).title || filename,
+          raw_xml: "<!-- Loaded directly from JSON payload: " + filename + " -->",
+          parsed_data: parsed
+        }});
+        window.applyLiveDashboardUpdate(newDoc);
+        return;
+      }}
+
+      // Parse C-CDA XML via browser DOMParser
+      const dom = new DOMParser().parseFromString(content, "application/xml");
+      const titleEl = dom.getElementsByTagName("title")[0];
+      const patRoleEl = dom.getElementsByTagName("patientRole")[0];
+      const patEl = patRoleEl ? patRoleEl.getElementsByTagName("patient")[0] : dom.getElementsByTagName("patient")[0];
+      let pName = "";
+      if (patEl) {{
+        const nameEl = patEl.getElementsByTagName("name")[0];
+        if (nameEl) {{
+          const parts = [];
+          const prefixes = nameEl.getElementsByTagName("prefix");
+          const givens = nameEl.getElementsByTagName("given");
+          const families = nameEl.getElementsByTagName("family");
+          const suffixes = nameEl.getElementsByTagName("suffix");
+          for (let i = 0; i < prefixes.length; i++) if (prefixes[i].textContent.trim()) parts.push(prefixes[i].textContent.trim());
+          for (let i = 0; i < givens.length; i++) if (givens[i].textContent.trim()) parts.push(givens[i].textContent.trim());
+          for (let i = 0; i < families.length; i++) if (families[i].textContent.trim()) parts.push(families[i].textContent.trim());
+          for (let i = 0; i < suffixes.length; i++) if (suffixes[i].textContent.trim()) parts.push(suffixes[i].textContent.trim());
+          pName = parts.length > 0 ? parts.join(" ") : (nameEl.textContent || "").replace(/\\s+/g, " ").trim();
+        }}
+      }}
+      if (!pName) pName = "Loaded XML Subject";
+
+      const birthEl = patEl ? patEl.getElementsByTagName("birthTime")[0] : null;
+      const genderEl = patEl ? patEl.getElementsByTagName("administrativeGenderCode")[0] : null;
+      const roleIdEl = patRoleEl ? patRoleEl.getElementsByTagName("id")[0] : null;
+      const codeEl = dom.getElementsByTagName("code")[0];
+      const effEl = dom.getElementsByTagName("effectiveTime")[0];
+      const docCode = (codeEl && codeEl.getAttribute("code")) || "C-CDA";
+      const secs = dom.getElementsByTagName("section");
+
+      const base = JSON.parse(JSON.stringify(getActiveDoc()));
+      base.key = filename;
+      base.filename = filename;
+      base.patient_name = pName;
+      base.dob = (birthEl && birthEl.getAttribute("value")) || "Unspecified";
+      base.gender = (genderEl && (genderEl.getAttribute("displayName") || genderEl.getAttribute("code"))) || "Unspecified";
+      base.mrn = (roleIdEl && roleIdEl.getAttribute("extension")) || "Unspecified";
+      base.doc_title = titleEl ? titleEl.textContent : filename;
+      base.doc_loinc = docCode;
+      base.doc_date = (effEl && effEl.getAttribute("value")) || base.doc_date;
+      base.section_count = secs.length;
+      base.raw_xml = content;
+      base.parsed_data = {{
+        document_meta: {{ title: base.doc_title, document_type: {{ code: docCode }}, effective_time: base.doc_date }},
+        patient: {{ name: {{ full_name: pName }}, birth_time: base.dob, gender: {{ display_name: base.gender }} }},
+        sections: {{ detected_sections: secs.length }}
+      }};
+      window.applyLiveDashboardUpdate(base);
+    }}
+
+    function initSSEIfConfigured() {{
+      if (typeof EventSource === "undefined") return;
+      const params = new URLSearchParams(window.location.search);
+      if (params.get("sse") === "off") return;
+      const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
+      const endpoint = params.get("sse") || window.__CCDA_SSE_ENDPOINT__ || (isHttp ? "/events" : "");
+      if (!endpoint) return;
+
+      let openedOnce = false;
+      const statusWrap = document.getElementById("stream-status");
+      try {{
+        const es = new EventSource(endpoint);
+        es.onopen = function () {{
+          openedOnce = true;
+          if (statusWrap) statusWrap.classList.remove("hidden");
+          document.getElementById("stream-dot").classList.add("live");
+          document.getElementById("stream-label").textContent = "LIVE SSE";
+        }};
+        es.onmessage = function (ev) {{
+          try {{
+            const data = JSON.parse(ev.data);
+            window.applyLiveDashboardUpdate(data);
+          }} catch (err) {{}}
+        }};
+        es.onerror = function () {{
+          document.getElementById("stream-dot").classList.remove("live");
+          if (statusWrap) statusWrap.classList.add("hidden");
+          if (!openedOnce && !params.get("sse") && !window.__CCDA_SSE_ENDPOINT__) {{
+            es.close();
+          }}
+        }};
+      }} catch (e) {{}}
+    }}
+
+    // =========================================================================
+    // 11. EVENT BINDINGS & BOOTSTRAP
+    // =========================================================================
+    function bindControls() {{
+      document.getElementById("doc-selector").addEventListener("change", function (e) {{
+        state.activeDocKey = e.target.value;
+        state.mol3d.activeId = ""; // Select primary medication of newly chosen patient while keeping camera angles!
+        state.graph.selectedNodeId = "patient_root";
+        refreshAllViewsPreserveViewport();
+      }});
+
+      document.getElementById("molecule-selector").addEventListener("change", function (e) {{
+        state.mol3d.activeId = e.target.value;
+        state.mol3d.hoveredAtom = null;
+        updateMoleculeReadout();
+        draw3DScene();
+      }});
+
+      document.getElementById("chart-mode-biomarkers").addEventListener("click", function () {{
+        state.chartMode = "biomarkers";
+        document.getElementById("chart-mode-biomarkers").classList.add("active");
+        document.getElementById("chart-mode-cohort").classList.remove("active");
+        renderQuantitativeChart();
+      }});
+
+      document.getElementById("chart-mode-cohort").addEventListener("click", function () {{
+        state.chartMode = "cohort";
+        document.getElementById("chart-mode-cohort").classList.add("active");
+        document.getElementById("chart-mode-biomarkers").classList.remove("active");
+        renderQuantitativeChart();
+      }});
+
+      document.querySelectorAll("[data-ledger-tab]").forEach(function (btn) {{
+        btn.addEventListener("click", function () {{
+          state.ledgerTab = btn.getAttribute("data-ledger-tab") || "medications";
+          document.querySelectorAll("[data-ledger-tab]").forEach(function (b) {{
+            b.classList.toggle("active", b === btn);
+          }});
+          renderClinicalLedger();
+        }});
+      }});
+
+      document.querySelectorAll("[data-map-tab]").forEach(function (btn) {{
+        btn.addEventListener("click", function () {{
+          state.mapTab = btn.getAttribute("data-map-tab") || "header_demographics";
+          document.querySelectorAll("[data-map-tab]").forEach(function (b) {{
+            b.classList.toggle("active", b === btn);
+          }});
+          renderMappingInspector();
+        }});
+      }});
+
+      document.getElementById("slice-mode-live").addEventListener("click", function () {{
+        state.useLiveJsonSlice = true;
+        document.getElementById("slice-mode-live").classList.add("active");
+        document.getElementById("slice-mode-spec").classList.remove("active");
+        renderMappingInspector();
+      }});
+
+      document.getElementById("slice-mode-spec").addEventListener("click", function () {{
+        state.useLiveJsonSlice = false;
+        document.getElementById("slice-mode-spec").classList.add("active");
+        document.getElementById("slice-mode-live").classList.remove("active");
+        renderMappingInspector();
+      }});
+
+      document.getElementById("search-input").addEventListener("input", function (e) {{
+        state.searchQuery = e.target.value || "";
+        // Auto-switch mapping tab if query directly names a section
+        const q = state.searchQuery.trim().toLowerCase();
+        if (q) {{
+          const hitSec = (BUNDLE.mapping_sections || []).find(function (s) {{
+            return s.title.toLowerCase().indexOf(q) !== -1 || s.id.toLowerCase().indexOf(q) !== -1;
+          }});
+          if (hitSec && state.mapTab !== "vocabulary_matrix") {{
+            state.mapTab = hitSec.id;
+            document.querySelectorAll("[data-map-tab]").forEach(function (b) {{
+              b.classList.toggle("active", b.getAttribute("data-map-tab") === state.mapTab);
+            }});
+          }}
+        }}
+        renderMappingInspector();
+      }});
+
+      function bindCopy(btnId, preSelector) {{
+        const btn = document.getElementById(btnId);
+        if (!btn) return;
+        btn.addEventListener("click", function () {{
+          const el = document.querySelector(preSelector);
+          if (!el || !navigator.clipboard) return;
+          const orig = btn.textContent;
+          navigator.clipboard.writeText(el.textContent || "").then(function () {{
+            btn.textContent = "Copied";
+            setTimeout(function () {{ btn.textContent = orig; }}, 1300);
+          }});
+        }});
+      }}
+      bindCopy("copy-xml-btn", "#xml-code-pre code");
+      bindCopy("copy-json-btn", "#json-code-pre code");
+
+      const fileBtn = document.getElementById("load-file-btn");
+      const fileInput = document.getElementById("local-file-input");
+      fileBtn.addEventListener("click", function () {{ fileInput.click(); }});
+      fileInput.addEventListener("change", function (ev) {{
+        const file = ev.target.files && ev.target.files[0];
+        if (!file) return;
+        const reader = new FileReader();
+        reader.onload = function (loadEv) {{
+          try {{
+            parseUploadedFile(file.name, String(loadEv.target.result || ""));
+          }} catch (err) {{}}
+        }};
+        reader.readAsText(file);
+      }});
+    }}
+
+    document.addEventListener("DOMContentLoaded", function () {{
+      populateDocumentSelector();
+      populateMoleculeSelector();
+      initGraphInteractions();
+      init3DRenderer();
+      bindControls();
+      initTheme();
+      refreshAllViewsPreserveViewport();
+      initSSEIfConfigured();
+    }});
+  }})();
+  </script>
 </body>
-</html>"""
+</html>
+"""

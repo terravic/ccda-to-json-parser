@@ -177,6 +177,57 @@ class TestVisualizer(unittest.TestCase):
         self.assertIn("Allergies", html_out)
         self.assertIn("sample_test.xml", html_out)
         self.assertIn("Metformin", html_out)
+
+    def test_design_md_compliance_and_workspace_dashboard(self):
+        from ccda_parser.visualizer import (
+            detect_host_system_theme,
+            generate_workspace_dashboard_html,
+        )
+
+        host_theme = detect_host_system_theme()
+        self.assertIn(host_theme, ("light", "dark"))
+
+        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        html_out = generate_workspace_dashboard_html(project_root)
+
+        # Typography: Instrument Serif, DM Sans, IBM Plex Mono, tabular-nums; zero Tailwind CDN
+        self.assertIn("Instrument Serif", html_out)
+        self.assertIn("DM Sans", html_out)
+        self.assertIn("IBM Plex Mono", html_out)
+        self.assertIn("tabular-nums", html_out)
+        self.assertNotIn("cdn.tailwindcss.com", html_out)
+
+        # Three-icon theme selector (Sun, Crescent Moon, Computer Monitor)
+        self.assertIn('id="theme-btn-light"', html_out)
+        self.assertIn('id="theme-btn-dark"', html_out)
+        self.assertIn('id="theme-btn-system"', html_out)
+        self.assertIn('data-theme-mode="light"', html_out)
+        self.assertIn('data-theme-mode="dark"', html_out)
+        self.assertIn('data-theme-mode="system"', html_out)
+        self.assertIn("prefers-color-scheme: dark", html_out)
+
+        # Exact Light & Dark Mode tokens (DESIGN.md Section 3)
+        for token in (
+            "#FAFAF9", "#FFFFFF", "#E7E5E4", "#1C1917", "#787774",
+            "#0D0E11", "#16171D", "#292A30", "#ECE8E2", "#9A9895",
+        ):
+            self.assertIn(token, html_out)
+
+        # Semantic Visualization Palette & required interactive canvases (DESIGN.md Section 5)
+        for accent in ("#0D9488", "#D97706", "#4F46E5", "#059669", "#E11D48"):
+            self.assertIn(accent, html_out)
+        self.assertIn("Interactive Relationship Node Map", html_out)
+        self.assertIn("Structural Data Diagram", html_out)
+
+        # Empirical workspace samples embedded & non-truncating Patient Subject pane
+        self.assertIn('id="kpi-patient-name" class="patient-subject-name"', html_out)
+        self.assertIn("patient-subject-pane", html_out)
+        self.assertIn("sample_1_continuity_of_care_document.xml", html_out)
+        self.assertIn("sample_2_discharge_summary.xml", html_out)
+        self.assertIn("sample_3_cardiology_referral_note.xml", html_out)
+        self.assertIn("sample_4_non_conforming_ccda.xml", html_out)
+
+
 class TestNonConformingCCDA(unittest.TestCase):
     def test_sample_4_non_conforming_document(self):
         sample_path = os.path.join(

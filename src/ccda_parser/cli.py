@@ -13,10 +13,10 @@ from typing import Any, Dict, List
 if __package__ is None or __package__ == "":
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     from ccda_parser.parser import CCDAParser, parse_ccda_file
-    from ccda_parser.visualizer import generate_patient_dashboard_html
+    from ccda_parser.visualizer import generate_patient_dashboard_html, generate_workspace_dashboard_html
 else:
     from .parser import CCDAParser, parse_ccda_file
-    from .visualizer import generate_patient_dashboard_html
+    from .visualizer import generate_patient_dashboard_html, generate_workspace_dashboard_html
 
 
 def main() -> int:
@@ -97,9 +97,13 @@ Examples:
 
     # Handle --mapping-dashboard if requested
     if args.mapping_dashboard:
-        out_dash = args.mapping_dashboard
-        from scripts.generate_mapping_dashboard import generate_html_dashboard
-        generate_html_dashboard(out_dash)
+        out_dash = os.path.abspath(args.mapping_dashboard)
+        out_dir = os.path.dirname(out_dash)
+        if out_dir:
+            os.makedirs(out_dir, exist_ok=True)
+        html_out = generate_workspace_dashboard_html()
+        with open(out_dash, "w", encoding="utf-8") as f:
+            f.write(html_out)
         print(f"✓ C-CDA to JSON Mapping Matrix Dashboard generated at: {out_dash}")
         if not input_path:
             return 0
