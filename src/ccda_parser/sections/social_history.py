@@ -22,6 +22,7 @@ from ..utils.xml_utils import (
     get_ids,
     get_template_ids,
     get_text,
+    has_template_id,
 )
 
 
@@ -51,8 +52,8 @@ def parse_social_history_section(section_el: ET.Element, ref_map: Optional[Dict[
 
         code_val = obs_code.get("code") if obs_code else ""
 
-        # Check for Smoking Status Observation (72166-2 or template 2.16.840.1.113883.10.20.22.4.78)
-        if code_val in ("72166-2", "ASSERTION") or any("2.16.840.1.113883.10.20.22.4.78" in t for t in obs_tids):
+        # Check for Smoking Status Observation (LOINC 72166-2 or template 2.16.840.1.113883.10.20.22.4.78)
+        if code_val == "72166-2" or has_template_id(obs_tids, "2.16.840.1.113883.10.20.22.4.78"):
             smoking_status = {
                 "status": obs_val,
                 "date": obs_time,

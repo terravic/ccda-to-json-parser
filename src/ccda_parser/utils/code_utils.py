@@ -16,6 +16,7 @@ Supports standard terminologies:
 - HL7 ActCode / Confidentiality / NullFlavor
 """
 
+import math
 from typing import Any, Dict, List, Optional
 import xml.etree.ElementTree as ET
 
@@ -36,6 +37,8 @@ KNOWN_CODE_SYSTEMS: Dict[str, str] = {
     "2.16.840.1.113883.6.69": "NDC",
     "2.16.840.1.113883.6.89": "NDF-RT",
     "2.16.840.1.113883.4.9": "UNII",
+    "2.16.840.1.113883.6.8": "UCUM",
+    "2.16.840.1.113883.3.26.1.1": "NCI Thesaurus",
     "2.16.840.1.113883.5.1": "AdministrativeGender",
     "2.16.840.1.113883.5.25": "Confidentiality",
     "2.16.840.1.113883.5.83": "ObservationInterpretation",
@@ -55,15 +58,12 @@ def parse_code(elem: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
     """
     Parses an HL7 CD, CE, CV, CS, or SC coded element.
     Extracts code, displayName, codeSystem, codeSystemName, translations,
-    and originalText reference.
+    originalText/reference, and nullFlavor without dropping metadata on nullFlavor='OTH'.
     """
     if elem is None:
         return None
 
     null_flavor = get_null_flavor(elem)
-    if null_flavor and not elem.attrib.get("code"):
-        return {"null_flavor": null_flavor}
-
     code = get_attr(elem, "code")
     display_name = get_attr(elem, "displayName")
     code_system = get_attr(elem, "codeSystem")
@@ -145,47 +145,49 @@ def parse_value_element(elem: Optional[ET.Element]) -> Optional[Any]:
     """
     Parses an HL7 <value> element which can be:
     - PQ (Physical Quantity): value and unit (e.g. value="120" unit="mm[Hg]")
-    - CD / CE (Coded): code, displayName, codeSystem
+    - CD / CE (Coded): code, displayName, codeSystem (including nullFlavor='OTH' with translations/originalText)
     - ST (String): text content
     - BL (Boolean): value="true"/"false"
-    - INT (Integer): value="1"
+    - INT / REAL (Numeric): value="1" or "1e5"
     - IVL_PQ (Interval Physical Quantity): low, high
     """
     if elem is None:
         return None
 
     null_flavor = get_null_flavor(elem)
-    if null_flavor and not elem.attrib.get("value") and not elem.attrib.get("code"):
-        return {"null_flavor": null_flavor}
-
     xsi_type = get_attr(elem, "type") or elem.attrib.get("{http://www.w3.org/2001/XMLSchema-instance}type")
+    xsi_local = xsi_type.lower().split(":")[-1] if xsi_type else ""
 
     # Check for Physical Quantity (PQ)
     val = get_attr(elem, "value")
     unit = get_attr(elem, "unit")
-    if val is not None and (unit is not None or (xsi_type and "pq" in xsi_type.lower())):
-        return {
+    if val is not None and (unit is not None or xsi_local == "pq"):
+        res: Dict[str, Any] = {
             "type": "PQ",
-            "value": float(val) if is_number(val) else val,
+            "value": float(val.strip()) if is_number(val) else val,
             "unit": unit,
             "formatted": f"{val} {unit}".strip() if unit else str(val),
         }
+        if null_flavor:
+            res["null_flavor"] = null_flavor
+        return res
 
-    # Check for Coded Value (CD / CE)
+    # Check for Coded Value (CD / CE / CV / CS / SC)
     code = get_attr(elem, "code")
-    if code is not None:
+    if code is not None or xsi_local in ("cd", "ce", "cv", "cs", "sc"):
         cd_data = parse_code(elem)
         if cd_data:
             cd_data["type"] = "CD"
             return cd_data
 
-    # Check for string or boolean or int value attr
+    # Check for string or boolean or numeric value attr
     if val is not None:
-        if val.lower() in ("true", "false"):
-            return {"type": "BL", "value": val.lower() == "true"}
+        if val.strip().lower() in ("true", "false"):
+            return {"type": "BL", "value": val.strip().lower() == "true"}
         if is_number(val):
+            s_val = val.strip()
             try:
-                num = float(val) if "." in val else int(val)
+                num: Any = float(s_val) if ("." in s_val or "e" in s_val.lower()) else int(s_val)
                 return {"type": "NUM", "value": num}
             except (ValueError, TypeError):
                 return {"type": "ST", "value": val}
@@ -201,9 +203,14 @@ def parse_value_element(elem: Optional[ET.Element]) -> Optional[Any]:
         high_unit = get_attr(high_el, "unit") if high_el is not None else None
         return {
             "type": "IVL_PQ",
-            "low": {"value": float(low_val) if low_val and is_number(low_val) else low_val, "unit": low_unit} if low_val else None,
-            "high": {"value": float(high_val) if high_val and is_number(high_val) else high_val, "unit": high_unit} if high_val else None,
+            "low": {"value": float(low_val.strip()) if low_val and is_number(low_val) else low_val, "unit": low_unit} if low_val else None,
+            "high": {"value": float(high_val.strip()) if high_val and is_number(high_val) else high_val, "unit": high_unit} if high_val else None,
         }
+
+    # Preserve originalText / reference / translations when nullFlavor is present
+    if null_flavor:
+        coded = parse_code(elem)
+        return coded or {"null_flavor": null_flavor}
 
     # Fallback to inner text
     inner_text = get_text(elem)
@@ -214,20 +221,18 @@ def parse_value_element(elem: Optional[ET.Element]) -> Optional[Any]:
 
 
 def is_number(s: Any) -> bool:
-    """Check if value is a valid finite numeric value (int or float)."""
-    if s is None:
+    """Check if value is a valid finite numeric value (int or float, excluding bool)."""
+    if s is None or isinstance(s, bool):
         return False
     if isinstance(s, (int, float)):
-        import math
         return not (math.isnan(s) or math.isinf(s))
     if not isinstance(s, str):
         return False
-    s_str = s.strip().lower()
-    if s_str in ("nan", "inf", "-inf", "+inf", "infinity", "-infinity", ""):
+    s_str = s.strip()
+    if not s_str:
         return False
     try:
         val = float(s_str)
-        import math
         return not (math.isnan(val) or math.isinf(val))
     except (ValueError, TypeError):
         return False

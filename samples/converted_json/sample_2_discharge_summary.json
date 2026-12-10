@@ -19,7 +19,10 @@
       "code_system_name": "Confidentiality"
     },
     "language": "en-US",
-    "set_id": null,
+    "set_id": {
+      "root": "2.16.840.1.113883.19.5",
+      "extension": "SET-DS-48190"
+    },
     "version_number": "1",
     "template_ids": [
       "2.16.840.1.113883.10.20.22.1.1:2015-08-01",
@@ -364,7 +367,7 @@
     "counts": {
       "allergies": 3,
       "medications": 5,
-      "problems": 0,
+      "problems": 4,
       "immunizations": 3,
       "vital_signs": 9,
       "lab_results": 8,
@@ -473,239 +476,132 @@
       ],
       "entries": [
         {
-          "statement_type": "act",
-          "template_ids": [
-            "2.16.840.1.113883.10.20.22.4.33"
-          ],
-          "code": {
-            "code": "CONC",
-            "code_system": "2.16.840.1.113883.5.6"
+          "problem": {
+            "code": "74400008",
+            "display_name": "Acute appendicitis",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "translations": [
+              {
+                "code": "K35.80",
+                "display_name": "Unspecified acute appendicitis",
+                "code_system": "2.16.840.1.113883.6.90",
+                "code_system_name": "ICD-10-CM"
+              }
+            ],
+            "type": "CD"
           },
-          "value": null,
-          "text": null,
-          "date": {
-            "low": "2023-09-10",
-            "high": "2023-09-12"
+          "problem_type": {
+            "code": "29308-4",
+            "display_name": "Diagnosis",
+            "code_system": "2.16.840.1.113883.6.1",
+            "code_system_name": "LOINC"
           },
           "status": "completed",
-          "relationships": [
-            {
-              "statement_type": "observation",
-              "template_ids": [
-                "2.16.840.1.113883.10.20.22.4.4"
-              ],
-              "code": {
-                "code": "29308-4",
-                "display_name": "Diagnosis",
-                "code_system": "2.16.840.1.113883.6.1",
-                "code_system_name": "LOINC"
-              },
-              "value": {
-                "code": "74400008",
-                "display_name": "Acute appendicitis",
-                "code_system": "2.16.840.1.113883.6.96",
-                "code_system_name": "SNOMED CT",
-                "translations": [
-                  {
-                    "code": "K35.80",
-                    "display_name": "Unspecified acute appendicitis",
-                    "code_system": "2.16.840.1.113883.6.90",
-                    "code_system_name": "ICD-10-CM"
-                  }
-                ],
-                "type": "CD"
-              },
-              "text": null,
-              "date": {
-                "low": "2023-09-10"
-              },
-              "status": "completed",
-              "relationships": null,
-              "ids": [
-                {
-                  "root": "e1234568-3451-11e2-81c1-0800200c9a66"
-                }
-              ],
-              "relationship_type": "SUBJ"
-            }
-          ],
+          "effective_time": {
+            "low": "2023-09-10"
+          },
+          "age_at_onset": null,
+          "health_status": null,
           "ids": [
             {
-              "root": "e1234567-3451-11e2-81c1-0800200c9a66"
+              "root": "e1234568-3451-11e2-81c1-0800200c9a66"
             }
           ]
         },
         {
-          "statement_type": "act",
-          "template_ids": [
-            "2.16.840.1.113883.10.20.22.4.33"
-          ],
-          "code": {
-            "code": "CONC",
-            "code_system": "2.16.840.1.113883.5.6"
-          },
-          "value": null,
-          "text": null,
-          "date": null,
-          "status": "completed",
-          "relationships": [
-            {
-              "statement_type": "observation",
-              "template_ids": [
-                "2.16.840.1.113883.10.20.22.4.4"
-              ],
-              "code": {
-                "code": "29308-4",
-                "display_name": "Diagnosis",
-                "code_system": "2.16.840.1.113883.6.1",
-                "code_system_name": "LOINC"
-              },
-              "value": {
-                "code": "87522002",
+          "problem": {
+            "code": "87522002",
+            "display_name": "Dehydration",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "translations": [
+              {
+                "code": "E86.0",
                 "display_name": "Dehydration",
-                "code_system": "2.16.840.1.113883.6.96",
-                "code_system_name": "SNOMED CT",
-                "translations": [
-                  {
-                    "code": "E86.0",
-                    "display_name": "Dehydration",
-                    "code_system": "2.16.840.1.113883.6.90",
-                    "code_system_name": "ICD-10-CM"
-                  }
-                ],
-                "type": "CD"
-              },
-              "text": null,
-              "date": null,
-              "status": "completed",
-              "relationships": null,
-              "ids": [
-                {
-                  "root": "e1234570-3451-11e2-81c1-0800200c9a66"
-                }
-              ],
-              "relationship_type": "SUBJ"
-            }
-          ],
+                "code_system": "2.16.840.1.113883.6.90",
+                "code_system_name": "ICD-10-CM"
+              }
+            ],
+            "type": "CD"
+          },
+          "problem_type": {
+            "code": "29308-4",
+            "display_name": "Diagnosis",
+            "code_system": "2.16.840.1.113883.6.1",
+            "code_system_name": "LOINC"
+          },
+          "status": "completed",
+          "effective_time": null,
+          "age_at_onset": null,
+          "health_status": null,
           "ids": [
             {
-              "root": "e1234569-3451-11e2-81c1-0800200c9a66"
+              "root": "e1234570-3451-11e2-81c1-0800200c9a66"
             }
           ]
         },
         {
-          "statement_type": "act",
-          "template_ids": [
-            "2.16.840.1.113883.10.20.22.4.33"
-          ],
-          "code": {
-            "code": "CONC",
-            "code_system": "2.16.840.1.113883.5.6"
+          "problem": {
+            "code": "22253000",
+            "display_name": "Pain after operation",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "translations": [
+              {
+                "code": "G89.18",
+                "display_name": "Other acute postprocedural pain",
+                "code_system": "2.16.840.1.113883.6.90",
+                "code_system_name": "ICD-10-CM"
+              }
+            ],
+            "type": "CD"
           },
-          "value": null,
-          "text": null,
-          "date": null,
+          "problem_type": {
+            "code": "29308-4",
+            "display_name": "Diagnosis",
+            "code_system": "2.16.840.1.113883.6.1",
+            "code_system_name": "LOINC"
+          },
           "status": "active",
-          "relationships": [
-            {
-              "statement_type": "observation",
-              "template_ids": [
-                "2.16.840.1.113883.10.20.22.4.4"
-              ],
-              "code": {
-                "code": "29308-4",
-                "display_name": "Diagnosis",
-                "code_system": "2.16.840.1.113883.6.1",
-                "code_system_name": "LOINC"
-              },
-              "value": {
-                "code": "22253000",
-                "display_name": "Pain after operation",
-                "code_system": "2.16.840.1.113883.6.96",
-                "code_system_name": "SNOMED CT",
-                "translations": [
-                  {
-                    "code": "G89.18",
-                    "display_name": "Other acute postprocedural pain",
-                    "code_system": "2.16.840.1.113883.6.90",
-                    "code_system_name": "ICD-10-CM"
-                  }
-                ],
-                "type": "CD"
-              },
-              "text": null,
-              "date": null,
-              "status": "completed",
-              "relationships": null,
-              "ids": [
-                {
-                  "root": "e1234572-3451-11e2-81c1-0800200c9a66"
-                }
-              ],
-              "relationship_type": "SUBJ"
-            }
-          ],
+          "effective_time": null,
+          "age_at_onset": null,
+          "health_status": null,
           "ids": [
             {
-              "root": "e1234571-3451-11e2-81c1-0800200c9a66"
+              "root": "e1234572-3451-11e2-81c1-0800200c9a66"
             }
           ]
         },
         {
-          "statement_type": "act",
-          "template_ids": [
-            "2.16.840.1.113883.10.20.22.4.33"
-          ],
-          "code": {
-            "code": "CONC",
-            "code_system": "2.16.840.1.113883.5.6"
+          "problem": {
+            "code": "59621000",
+            "display_name": "Essential hypertension",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "translations": [
+              {
+                "code": "I10",
+                "display_name": "Essential (primary) hypertension",
+                "code_system": "2.16.840.1.113883.6.90",
+                "code_system_name": "ICD-10-CM"
+              }
+            ],
+            "type": "CD"
           },
-          "value": null,
-          "text": null,
-          "date": null,
+          "problem_type": {
+            "code": "29308-4",
+            "display_name": "Diagnosis",
+            "code_system": "2.16.840.1.113883.6.1",
+            "code_system_name": "LOINC"
+          },
           "status": "active",
-          "relationships": [
-            {
-              "statement_type": "observation",
-              "template_ids": [
-                "2.16.840.1.113883.10.20.22.4.4"
-              ],
-              "code": {
-                "code": "29308-4",
-                "display_name": "Diagnosis",
-                "code_system": "2.16.840.1.113883.6.1",
-                "code_system_name": "LOINC"
-              },
-              "value": {
-                "code": "59621000",
-                "display_name": "Essential hypertension",
-                "code_system": "2.16.840.1.113883.6.96",
-                "code_system_name": "SNOMED CT",
-                "translations": [
-                  {
-                    "code": "I10",
-                    "display_name": "Essential (primary) hypertension",
-                    "code_system": "2.16.840.1.113883.6.90",
-                    "code_system_name": "ICD-10-CM"
-                  }
-                ],
-                "type": "CD"
-              },
-              "text": null,
-              "date": null,
-              "status": "completed",
-              "relationships": null,
-              "ids": [
-                {
-                  "root": "e1234574-3451-11e2-81c1-0800200c9a66"
-                }
-              ],
-              "relationship_type": "SUBJ"
-            }
-          ],
+          "effective_time": null,
+          "age_at_onset": null,
+          "health_status": null,
           "ids": [
             {
-              "root": "e1234573-3451-11e2-81c1-0800200c9a66"
+              "root": "e1234574-3451-11e2-81c1-0800200c9a66"
             }
           ]
         }
@@ -1246,15 +1142,18 @@
             "code_system_name": "RxNorm"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "419199007",
+            "display_name": "Allergy to substance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2015-03-10"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -1288,15 +1187,18 @@
             "code_system_name": "RxNorm"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "59037007",
+            "display_name": "Drug intolerance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2018-07-20"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -1330,15 +1232,18 @@
             "code_system_name": "SNOMED CT"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "419199007",
+            "display_name": "Allergy to substance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2012-01-15"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -2666,7 +2571,7 @@
           },
           "date": "2023-09-10",
           "status": "completed",
-          "negation": false,
+          "negated": false,
           "refusal_reason": null,
           "dose": null,
           "route": null,
@@ -2689,7 +2594,7 @@
           },
           "date": "2022-10-15",
           "status": "completed",
-          "negation": false,
+          "negated": false,
           "refusal_reason": null,
           "dose": null,
           "route": null,
@@ -2712,7 +2617,7 @@
           },
           "date": "2021-04-12",
           "status": "completed",
-          "negation": false,
+          "negated": false,
           "refusal_reason": null,
           "dose": null,
           "route": null,
@@ -2785,6 +2690,7 @@
             "code_system_name": "CPT-4"
           },
           "date": "2023-09-10T08:30:00-04:00",
+          "discharge_disposition": null,
           "performers": [
             {
               "name": "Dr. Mark Reynolds, MD",
@@ -2960,239 +2866,132 @@
       ],
       "entries": [
         {
-          "statement_type": "act",
-          "template_ids": [
-            "2.16.840.1.113883.10.20.22.4.33"
-          ],
-          "code": {
-            "code": "CONC",
-            "code_system": "2.16.840.1.113883.5.6"
+          "problem": {
+            "code": "74400008",
+            "display_name": "Acute appendicitis",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "translations": [
+              {
+                "code": "K35.80",
+                "display_name": "Unspecified acute appendicitis",
+                "code_system": "2.16.840.1.113883.6.90",
+                "code_system_name": "ICD-10-CM"
+              }
+            ],
+            "type": "CD"
           },
-          "value": null,
-          "text": null,
-          "date": {
-            "low": "2023-09-10",
-            "high": "2023-09-12"
+          "problem_type": {
+            "code": "29308-4",
+            "display_name": "Diagnosis",
+            "code_system": "2.16.840.1.113883.6.1",
+            "code_system_name": "LOINC"
           },
           "status": "completed",
-          "relationships": [
-            {
-              "statement_type": "observation",
-              "template_ids": [
-                "2.16.840.1.113883.10.20.22.4.4"
-              ],
-              "code": {
-                "code": "29308-4",
-                "display_name": "Diagnosis",
-                "code_system": "2.16.840.1.113883.6.1",
-                "code_system_name": "LOINC"
-              },
-              "value": {
-                "code": "74400008",
-                "display_name": "Acute appendicitis",
-                "code_system": "2.16.840.1.113883.6.96",
-                "code_system_name": "SNOMED CT",
-                "translations": [
-                  {
-                    "code": "K35.80",
-                    "display_name": "Unspecified acute appendicitis",
-                    "code_system": "2.16.840.1.113883.6.90",
-                    "code_system_name": "ICD-10-CM"
-                  }
-                ],
-                "type": "CD"
-              },
-              "text": null,
-              "date": {
-                "low": "2023-09-10"
-              },
-              "status": "completed",
-              "relationships": null,
-              "ids": [
-                {
-                  "root": "e1234568-3451-11e2-81c1-0800200c9a66"
-                }
-              ],
-              "relationship_type": "SUBJ"
-            }
-          ],
+          "effective_time": {
+            "low": "2023-09-10"
+          },
+          "age_at_onset": null,
+          "health_status": null,
           "ids": [
             {
-              "root": "e1234567-3451-11e2-81c1-0800200c9a66"
+              "root": "e1234568-3451-11e2-81c1-0800200c9a66"
             }
           ]
         },
         {
-          "statement_type": "act",
-          "template_ids": [
-            "2.16.840.1.113883.10.20.22.4.33"
-          ],
-          "code": {
-            "code": "CONC",
-            "code_system": "2.16.840.1.113883.5.6"
-          },
-          "value": null,
-          "text": null,
-          "date": null,
-          "status": "completed",
-          "relationships": [
-            {
-              "statement_type": "observation",
-              "template_ids": [
-                "2.16.840.1.113883.10.20.22.4.4"
-              ],
-              "code": {
-                "code": "29308-4",
-                "display_name": "Diagnosis",
-                "code_system": "2.16.840.1.113883.6.1",
-                "code_system_name": "LOINC"
-              },
-              "value": {
-                "code": "87522002",
+          "problem": {
+            "code": "87522002",
+            "display_name": "Dehydration",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "translations": [
+              {
+                "code": "E86.0",
                 "display_name": "Dehydration",
-                "code_system": "2.16.840.1.113883.6.96",
-                "code_system_name": "SNOMED CT",
-                "translations": [
-                  {
-                    "code": "E86.0",
-                    "display_name": "Dehydration",
-                    "code_system": "2.16.840.1.113883.6.90",
-                    "code_system_name": "ICD-10-CM"
-                  }
-                ],
-                "type": "CD"
-              },
-              "text": null,
-              "date": null,
-              "status": "completed",
-              "relationships": null,
-              "ids": [
-                {
-                  "root": "e1234570-3451-11e2-81c1-0800200c9a66"
-                }
-              ],
-              "relationship_type": "SUBJ"
-            }
-          ],
+                "code_system": "2.16.840.1.113883.6.90",
+                "code_system_name": "ICD-10-CM"
+              }
+            ],
+            "type": "CD"
+          },
+          "problem_type": {
+            "code": "29308-4",
+            "display_name": "Diagnosis",
+            "code_system": "2.16.840.1.113883.6.1",
+            "code_system_name": "LOINC"
+          },
+          "status": "completed",
+          "effective_time": null,
+          "age_at_onset": null,
+          "health_status": null,
           "ids": [
             {
-              "root": "e1234569-3451-11e2-81c1-0800200c9a66"
+              "root": "e1234570-3451-11e2-81c1-0800200c9a66"
             }
           ]
         },
         {
-          "statement_type": "act",
-          "template_ids": [
-            "2.16.840.1.113883.10.20.22.4.33"
-          ],
-          "code": {
-            "code": "CONC",
-            "code_system": "2.16.840.1.113883.5.6"
+          "problem": {
+            "code": "22253000",
+            "display_name": "Pain after operation",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "translations": [
+              {
+                "code": "G89.18",
+                "display_name": "Other acute postprocedural pain",
+                "code_system": "2.16.840.1.113883.6.90",
+                "code_system_name": "ICD-10-CM"
+              }
+            ],
+            "type": "CD"
           },
-          "value": null,
-          "text": null,
-          "date": null,
+          "problem_type": {
+            "code": "29308-4",
+            "display_name": "Diagnosis",
+            "code_system": "2.16.840.1.113883.6.1",
+            "code_system_name": "LOINC"
+          },
           "status": "active",
-          "relationships": [
-            {
-              "statement_type": "observation",
-              "template_ids": [
-                "2.16.840.1.113883.10.20.22.4.4"
-              ],
-              "code": {
-                "code": "29308-4",
-                "display_name": "Diagnosis",
-                "code_system": "2.16.840.1.113883.6.1",
-                "code_system_name": "LOINC"
-              },
-              "value": {
-                "code": "22253000",
-                "display_name": "Pain after operation",
-                "code_system": "2.16.840.1.113883.6.96",
-                "code_system_name": "SNOMED CT",
-                "translations": [
-                  {
-                    "code": "G89.18",
-                    "display_name": "Other acute postprocedural pain",
-                    "code_system": "2.16.840.1.113883.6.90",
-                    "code_system_name": "ICD-10-CM"
-                  }
-                ],
-                "type": "CD"
-              },
-              "text": null,
-              "date": null,
-              "status": "completed",
-              "relationships": null,
-              "ids": [
-                {
-                  "root": "e1234572-3451-11e2-81c1-0800200c9a66"
-                }
-              ],
-              "relationship_type": "SUBJ"
-            }
-          ],
+          "effective_time": null,
+          "age_at_onset": null,
+          "health_status": null,
           "ids": [
             {
-              "root": "e1234571-3451-11e2-81c1-0800200c9a66"
+              "root": "e1234572-3451-11e2-81c1-0800200c9a66"
             }
           ]
         },
         {
-          "statement_type": "act",
-          "template_ids": [
-            "2.16.840.1.113883.10.20.22.4.33"
-          ],
-          "code": {
-            "code": "CONC",
-            "code_system": "2.16.840.1.113883.5.6"
+          "problem": {
+            "code": "59621000",
+            "display_name": "Essential hypertension",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "translations": [
+              {
+                "code": "I10",
+                "display_name": "Essential (primary) hypertension",
+                "code_system": "2.16.840.1.113883.6.90",
+                "code_system_name": "ICD-10-CM"
+              }
+            ],
+            "type": "CD"
           },
-          "value": null,
-          "text": null,
-          "date": null,
+          "problem_type": {
+            "code": "29308-4",
+            "display_name": "Diagnosis",
+            "code_system": "2.16.840.1.113883.6.1",
+            "code_system_name": "LOINC"
+          },
           "status": "active",
-          "relationships": [
-            {
-              "statement_type": "observation",
-              "template_ids": [
-                "2.16.840.1.113883.10.20.22.4.4"
-              ],
-              "code": {
-                "code": "29308-4",
-                "display_name": "Diagnosis",
-                "code_system": "2.16.840.1.113883.6.1",
-                "code_system_name": "LOINC"
-              },
-              "value": {
-                "code": "59621000",
-                "display_name": "Essential hypertension",
-                "code_system": "2.16.840.1.113883.6.96",
-                "code_system_name": "SNOMED CT",
-                "translations": [
-                  {
-                    "code": "I10",
-                    "display_name": "Essential (primary) hypertension",
-                    "code_system": "2.16.840.1.113883.6.90",
-                    "code_system_name": "ICD-10-CM"
-                  }
-                ],
-                "type": "CD"
-              },
-              "text": null,
-              "date": null,
-              "status": "completed",
-              "relationships": null,
-              "ids": [
-                {
-                  "root": "e1234574-3451-11e2-81c1-0800200c9a66"
-                }
-              ],
-              "relationship_type": "SUBJ"
-            }
-          ],
+          "effective_time": null,
+          "age_at_onset": null,
+          "health_status": null,
           "ids": [
             {
-              "root": "e1234573-3451-11e2-81c1-0800200c9a66"
+              "root": "e1234574-3451-11e2-81c1-0800200c9a66"
             }
           ]
         }
@@ -3733,15 +3532,18 @@
             "code_system_name": "RxNorm"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "419199007",
+            "display_name": "Allergy to substance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2015-03-10"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -3775,15 +3577,18 @@
             "code_system_name": "RxNorm"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "59037007",
+            "display_name": "Drug intolerance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2018-07-20"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -3817,15 +3622,18 @@
             "code_system_name": "SNOMED CT"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "419199007",
+            "display_name": "Allergy to substance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2012-01-15"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -5153,7 +4961,7 @@
           },
           "date": "2023-09-10",
           "status": "completed",
-          "negation": false,
+          "negated": false,
           "refusal_reason": null,
           "dose": null,
           "route": null,
@@ -5176,7 +4984,7 @@
           },
           "date": "2022-10-15",
           "status": "completed",
-          "negation": false,
+          "negated": false,
           "refusal_reason": null,
           "dose": null,
           "route": null,
@@ -5199,7 +5007,7 @@
           },
           "date": "2021-04-12",
           "status": "completed",
-          "negation": false,
+          "negated": false,
           "refusal_reason": null,
           "dose": null,
           "route": null,
@@ -5272,6 +5080,7 @@
             "code_system_name": "CPT-4"
           },
           "date": "2023-09-10T08:30:00-04:00",
+          "discharge_disposition": null,
           "performers": [
             {
               "name": "Dr. Mark Reynolds, MD",

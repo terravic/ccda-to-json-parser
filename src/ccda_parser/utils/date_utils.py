@@ -8,16 +8,73 @@ Handles:
 - nullFlavor values (UNK, NA, NI, etc.)
 """
 
+import datetime
 import re
 from typing import Any, Dict, Optional, Union
 import xml.etree.ElementTree as ET
 
 from .xml_utils import find_child, get_attr, get_null_flavor
 
+_ISO_RE = re.compile(
+    r"^(\d{4})(?:-(\d{2})(?:-(\d{2})(?:T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(Z|([+-])(\d{2}):(\d{2}))?)?)?)?$"
+)
+_HL7_TS_RE = re.compile(
+    r"^(\d{4}|\d{6}|\d{8}|\d{10}|\d{12}|\d{14})(?:\.(\d+))?(?:([+-])(\d{2}|\d{4})|(Z))?$"
+)
+
+
+def _valid_calendar_and_time(
+    year: int,
+    month: Optional[int] = None,
+    day: Optional[int] = None,
+    hour: Optional[int] = None,
+    minute: Optional[int] = None,
+    second: Optional[int] = None,
+) -> bool:
+    if year < 1:
+        return False
+    if month is not None and not (1 <= month <= 12):
+        return False
+    if day is not None:
+        try:
+            datetime.date(year, month or 0, day)
+        except ValueError:
+            return False
+    if hour is not None and not (0 <= hour <= 23):
+        return False
+    if minute is not None and not (0 <= minute <= 59):
+        return False
+    if second is not None and not (0 <= second <= 59):
+        return False
+    return True
+
+
+def is_valid_iso_date_or_ts(val: Optional[str]) -> bool:
+    """Validate an ISO-8601 date or timestamp string including calendar and time bounds."""
+    if not val or not isinstance(val, str):
+        return False
+    m = _ISO_RE.match(val.strip())
+    if not m:
+        return False
+    year = int(m.group(1))
+    month = int(m.group(2)) if m.group(2) is not None else None
+    day = int(m.group(3)) if m.group(3) is not None else None
+    hour = int(m.group(4)) if m.group(4) is not None else None
+    minute = int(m.group(5)) if m.group(5) is not None else None
+    second = int(m.group(6)) if m.group(6) is not None else None
+    if not _valid_calendar_and_time(year, month, day, hour, minute, second):
+        return False
+    tz_h, tz_m = m.group(10), m.group(11)
+    if tz_h is not None and tz_m is not None:
+        if not (0 <= int(tz_h) <= 23 and 0 <= int(tz_m) <= 59):
+            return False
+    return True
+
 
 def parse_hl7_date(ts_str: Optional[str]) -> Optional[str]:
     """
     Converts an HL7 timestamp string into an ISO-8601 formatted date/datetime string.
+    Preserves already-valid ISO-8601 values intact and returns malformed strings verbatim.
 
     Examples:
         "20230514" -> "2023-05-14"
@@ -35,77 +92,64 @@ def parse_hl7_date(ts_str: Optional[str]) -> Optional[str]:
     if not s:
         return None
 
-    # Handle timezone offset if present
-    tz_part = ""
-    if "+" in s:
-        s, tz_raw = s.split("+", 1)
-        if tz_raw == "0000" or tz_raw == "00":
-            tz_part = "Z"
-        elif len(tz_raw) == 4:
-            tz_part = f"+{tz_raw[:2]}:{tz_raw[2:]}"
-        else:
-            tz_part = f"+{tz_raw}"
-    elif "-" in s and len(s) > 8 and not re.match(r"^\d{4}-\d{2}-\d{2}", s):
-        # Only split if it's an HL7 offset (e.g. 20230514153022-0400), not already ISO
-        parts = s.split("-")
-        if len(parts) == 2 and len(parts[0]) >= 8:
-            s, tz_raw = parts[0], parts[1]
-            if len(tz_raw) == 4:
-                tz_part = f"-{tz_raw[:2]}:{tz_raw[2:]}"
-            else:
-                tz_part = f"-{tz_raw}"
+    # Pass through already-valid ISO-8601 dates/timestamps intact
+    if "-" in s and is_valid_iso_date_or_ts(s):
+        return s
 
-    # Extract digits and optional milliseconds
-    match = re.match(r"^(\d+)(?:\.(\d+))?", s)
+    match = _HL7_TS_RE.match(s)
     if not match:
-        # Fallback if already ISO formatted or contains other string
         return ts_str
 
-    digits = match.group(1)
-    millis = match.group(2)
+    digits, millis, tz_sign, tz_raw, tz_z = match.groups()
+    length = len(digits)
+
+    # Fractional seconds are only valid on full YYYYMMDDHHMMSS timestamps
+    if millis and length < 14:
+        return ts_str
+
+    # Timezone offsets are only valid when at least YYYYMMDD is specified
+    tz_part = ""
+    if tz_z:
+        if length < 8:
+            return ts_str
+        tz_part = "Z"
+    elif tz_sign and tz_raw:
+        if length < 8:
+            return ts_str
+        tz_h = int(tz_raw[:2])
+        tz_m = int(tz_raw[2:]) if len(tz_raw) == 4 else 0
+        if not (0 <= tz_h <= 23 and 0 <= tz_m <= 59):
+            return ts_str
+        if tz_sign == "+" and tz_h == 0 and tz_m == 0:
+            tz_part = "Z"
+        else:
+            tz_part = f"{tz_sign}{tz_h:02d}:{tz_m:02d}"
+
+    year = int(digits[0:4])
+    month = int(digits[4:6]) if length >= 6 else None
+    day = int(digits[6:8]) if length >= 8 else None
+    hour = int(digits[8:10]) if length >= 10 else None
+    minute = int(digits[10:12]) if length >= 12 else None
+    sec = int(digits[12:14]) if length >= 14 else None
+
+    if not _valid_calendar_and_time(year, month, day, hour, minute, sec):
+        return ts_str
+
     ms_str = f".{millis[:3]}" if millis else ""
 
-    length = len(digits)
-    if length >= 14:
-        # YYYYMMDDHHMMSS
-        year = digits[0:4]
-        month = digits[4:6]
-        day = digits[6:8]
-        hour = digits[8:10]
-        minute = digits[10:12]
-        sec = digits[12:14]
-        return f"{year}-{month}-{day}T{hour}:{minute}:{sec}{ms_str}{tz_part}"
-    elif length == 12:
-        # YYYYMMDDHHMM
-        year = digits[0:4]
-        month = digits[4:6]
-        day = digits[6:8]
-        hour = digits[8:10]
-        minute = digits[10:12]
-        return f"{year}-{month}-{day}T{hour}:{minute}:00{tz_part}"
-    elif length == 10:
-        # YYYYMMDDHH
-        year = digits[0:4]
-        month = digits[4:6]
-        day = digits[6:8]
-        hour = digits[8:10]
-        return f"{year}-{month}-{day}T{hour}:00:00{tz_part}"
-    elif length == 8:
-        # YYYYMMDD
-        year = digits[0:4]
-        month = digits[4:6]
-        day = digits[6:8]
-        return f"{year}-{month}-{day}"
-    elif length == 6:
-        # YYYYMM
-        year = digits[0:4]
-        month = digits[4:6]
-        return f"{year}-{month}"
-    elif length == 4:
-        # YYYY
-        return digits[0:4]
-
-    return ts_str
+    if length == 14:
+        return f"{digits[0:4]}-{digits[4:6]}-{digits[6:8]}T{digits[8:10]}:{digits[10:12]}:{digits[12:14]}{ms_str}{tz_part}"
+    if length == 12:
+        return f"{digits[0:4]}-{digits[4:6]}-{digits[6:8]}T{digits[8:10]}:{digits[10:12]}:00{tz_part}"
+    if length == 10:
+        return f"{digits[0:4]}-{digits[4:6]}-{digits[6:8]}T{digits[8:10]}:00:00{tz_part}"
+    if length == 8:
+        if tz_part:
+            return f"{digits[0:4]}-{digits[4:6]}-{digits[6:8]}T00:00:00{tz_part}"
+        return f"{digits[0:4]}-{digits[4:6]}-{digits[6:8]}"
+    if length == 6:
+        return f"{digits[0:4]}-{digits[4:6]}"
+    return digits[0:4]
 
 
 def parse_effective_time(elem: Optional[ET.Element]) -> Optional[Union[str, Dict[str, Any]]]:
@@ -152,8 +196,12 @@ def parse_effective_time(elem: Optional[ET.Element]) -> Optional[Union[str, Dict
 
     center_el = find_child(elem, "center")
     if center_el is not None:
-        center_val = get_attr(center_el, "value")
-        result["center"] = parse_hl7_date(center_val) if center_val else None
+        center_nf = get_null_flavor(center_el)
+        if center_nf:
+            result["center"] = {"null_flavor": center_nf}
+        else:
+            center_val = get_attr(center_el, "value")
+            result["center"] = parse_hl7_date(center_val) if center_val else None
 
     width_el = find_child(elem, "width")
     if width_el is not None:

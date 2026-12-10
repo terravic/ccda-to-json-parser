@@ -7,7 +7,8 @@ LOINC: 10160-0, 29549-3, 10183-2
 from typing import Any, Dict, List, Optional
 import xml.etree.ElementTree as ET
 
-from ..utils.code_utils import parse_code, parse_value_element
+from .header import parse_name
+from ..utils.code_utils import is_number, parse_code, parse_value_element
 from ..utils.date_utils import parse_effective_time
 from ..utils.narrative_utils import (
     extract_narrative_text,
@@ -22,7 +23,20 @@ from ..utils.xml_utils import (
     get_ids,
     get_template_ids,
     get_text,
+    has_template_id,
 )
+
+
+def _parse_quantity(elem: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
+    if elem is None:
+        return None
+    val = get_attr(elem, "value")
+    unit = get_attr(elem, "unit")
+    return {
+        "value": float(val.strip()) if is_number(val) else val,
+        "unit": unit,
+        "formatted": (f"{val} {unit}".strip() if unit else val) if val else None,
+    }
 
 
 def parse_medications_section(section_el: ET.Element, ref_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
@@ -54,7 +68,7 @@ def parse_medications_section(section_el: ET.Element, ref_map: Optional[Dict[str
             if not parsed_eff:
                 continue
             xsi_type = get_attr(eff_time, "type") or ""
-            if "PIVL" in xsi_type or (isinstance(parsed_eff, dict) and "period" in parsed_eff):
+            if "pivl" in xsi_type.lower() or (isinstance(parsed_eff, dict) and "period" in parsed_eff):
                 schedule = parsed_eff
             elif isinstance(parsed_eff, dict) and ("low" in parsed_eff or "high" in parsed_eff):
                 date_range = parsed_eff
@@ -64,29 +78,9 @@ def parse_medications_section(section_el: ET.Element, ref_map: Optional[Dict[str
         # Route
         route = parse_code(find_child(sub_adm, "routeCode"))
 
-        # Dose Quantity
-        dose_el = find_child(sub_adm, "doseQuantity")
-        dose = None
-        if dose_el is not None:
-            d_val = get_attr(dose_el, "value")
-            d_unit = get_attr(dose_el, "unit")
-            dose = {
-                "value": float(d_val) if d_val and d_val.replace(".", "", 1).isdigit() else d_val,
-                "unit": d_unit,
-                "formatted": f"{d_val} {d_unit}".strip() if d_val else None,
-            }
-
-        # Rate Quantity
-        rate_el = find_child(sub_adm, "rateQuantity")
-        rate = None
-        if rate_el is not None:
-            r_val = get_attr(rate_el, "value")
-            r_unit = get_attr(rate_el, "unit")
-            rate = {
-                "value": float(r_val) if r_val and r_val.replace(".", "", 1).isdigit() else r_val,
-                "unit": r_unit,
-                "formatted": f"{r_val} {r_unit}".strip() if r_val else None,
-            }
+        # Dose Quantity & Rate Quantity
+        dose = _parse_quantity(find_child(sub_adm, "doseQuantity"))
+        rate = _parse_quantity(find_child(sub_adm, "rateQuantity"))
 
         # Consumable / Medication product
         medication = None
@@ -130,24 +124,32 @@ def parse_medications_section(section_el: ET.Element, ref_map: Optional[Dict[str
                 }
 
         for rel in find_children(sub_adm, "entryRelationship"):
-            # Indication Observation (2.16.840.1.113883.10.20.22.4.19)
-            obs = find_child(rel, "observation")
-            if obs is not None:
-                ind_val = parse_value_element(find_child(obs, "value"))
-                if ind_val:
-                    indication = ind_val
+            rel_type = get_attr(rel, "typeCode")
 
-            # Patient Instruction Act (2.16.840.1.113883.10.20.22.4.20)
+            # Indication Observation (2.16.840.1.113883.10.20.22.4.19 / typeCode="RSON")
+            obs = find_child(rel, "observation")
+            if obs is not None and indication is None:
+                obs_tids = get_template_ids(obs)
+                if has_template_id(obs_tids, "2.16.840.1.113883.10.20.22.4.19") or rel_type == "RSON":
+                    ind_val = parse_value_element(find_child(obs, "value"))
+                    if ind_val:
+                        indication = ind_val
+
+            # Patient Instruction Act (2.16.840.1.113883.10.20.22.4.20 / typeCode="SUBJ")
             act = find_child(rel, "act")
-            if act is not None:
-                inst_text_el = find_child(act, "text")
-                if inst_text_el is not None:
-                    instructions = get_text(inst_text_el)
-                    ref_el = find_child(inst_text_el, "reference")
-                    if ref_el is not None and ref_map:
-                        ref_val = get_attr(ref_el, "value", "").lstrip("#")
-                        if ref_val in ref_map:
-                            instructions = ref_map[ref_val]
+            if act is not None and instructions is None:
+                act_tids = get_template_ids(act)
+                if has_template_id(act_tids, "2.16.840.1.113883.10.20.22.4.20") or rel_type == "SUBJ":
+                    inst_text_el = find_child(act, "text")
+                    if inst_text_el is not None:
+                        inst_text = get_text(inst_text_el)
+                        ref_el = find_child(inst_text_el, "reference")
+                        if ref_el is not None and ref_map:
+                            ref_val = (get_attr(ref_el, "value", "") or "").lstrip("#")
+                            if ref_val in ref_map:
+                                inst_text = ref_map[ref_val]
+                        if inst_text:
+                            instructions = inst_text
 
         # Performer / Prescriber
         performer = None
@@ -157,7 +159,7 @@ def parse_medications_section(section_el: ET.Element, ref_map: Optional[Dict[str
             if assign_el is not None:
                 person = find_child(assign_el, "assignedPerson")
                 if person is not None:
-                    p_name = get_text(find_child(person, "name"))
+                    p_name = parse_name(find_child(person, "name")).get("full_name")
                     if p_name:
                         performer = {"name": p_name}
 
@@ -169,7 +171,7 @@ def parse_medications_section(section_el: ET.Element, ref_map: Optional[Dict[str
             "route": route,
             "schedule": schedule,
             "date_range": date_range,
-            "effective_times": effective_times if not date_range and not schedule else None,
+            "effective_times": effective_times or None,
             "indication": indication,
             "instructions": instructions,
             "precondition": precondition,

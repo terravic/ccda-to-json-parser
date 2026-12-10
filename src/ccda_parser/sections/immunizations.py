@@ -7,7 +7,8 @@ LOINC: 11369-6
 from typing import Any, Dict, List, Optional
 import xml.etree.ElementTree as ET
 
-from ..utils.code_utils import parse_code, parse_value_element
+from .header import parse_name
+from ..utils.code_utils import is_number, parse_code, parse_value_element
 from ..utils.date_utils import parse_effective_time
 from ..utils.narrative_utils import (
     extract_narrative_text,
@@ -22,6 +23,7 @@ from ..utils.xml_utils import (
     get_ids,
     get_template_ids,
     get_text,
+    has_template_id,
 )
 
 
@@ -43,7 +45,7 @@ def parse_immunizations_section(section_el: ET.Element, ref_map: Optional[Dict[s
 
         imm_ids = get_ids(sub_adm)
         status_code = get_attr(find_child(sub_adm, "statusCode"), "code")
-        negation_ind = get_attr(sub_adm, "negationInd") == "true"
+        negation_ind = (get_attr(sub_adm, "negationInd") or "").strip().lower() == "true"
         date_administered = parse_effective_time(find_child(sub_adm, "effectiveTime"))
         route = parse_code(find_child(sub_adm, "routeCode"))
         site = parse_code(find_child(sub_adm, "approachSiteCode"))
@@ -55,9 +57,9 @@ def parse_immunizations_section(section_el: ET.Element, ref_map: Optional[Dict[s
             d_val = get_attr(dose_el, "value")
             d_unit = get_attr(dose_el, "unit")
             dose = {
-                "value": float(d_val) if d_val and d_val.replace(".", "", 1).isdigit() else d_val,
+                "value": float(d_val.strip()) if is_number(d_val) else d_val,
                 "unit": d_unit,
-                "formatted": f"{d_val} {d_unit}".strip() if d_val else None,
+                "formatted": (f"{d_val} {d_unit}".strip() if d_unit else d_val) if d_val else None,
             }
 
         # Vaccine product
@@ -83,14 +85,21 @@ def parse_immunizations_section(section_el: ET.Element, ref_map: Optional[Dict[s
         if vaccine and not vaccine.get("display_name") and vaccine.get("reference_id") and ref_map:
             vaccine["display_name"] = ref_map.get(vaccine["reference_id"])
 
-        # Refusal reason if refused / negated
+        # Refusal reason if refused / negated (C-CDA R2.1 2.16.840.1.113883.10.20.22.4.53 stores reason in <code>)
         refusal_reason = None
         for rel in find_children(sub_adm, "entryRelationship"):
             obs = find_child(rel, "observation")
-            if obs is not None:
-                obs_code = parse_code(find_child(obs, "code"))
-                if obs_code and obs_code.get("code") in ("PATOBJ", "IMMUNIZ", "refusal"):
-                    refusal_reason = parse_value_element(find_child(obs, "value"))
+            if obs is None:
+                continue
+            obs_tids = get_template_ids(obs)
+            obs_code = parse_code(find_child(obs, "code"))
+            rel_type = get_attr(rel, "typeCode")
+            if (
+                has_template_id(obs_tids, "2.16.840.1.113883.10.20.22.4.53")
+                or rel_type == "RSON"
+                or (obs_code and obs_code.get("code") in ("PATOBJ", "IMMUNIZ", "MEDPREC", "OSTOCK", "PHILISOP", "RELIG", "VACEFF", "VACSAF", "refusal"))
+            ):
+                refusal_reason = parse_value_element(find_child(obs, "value")) or obs_code
 
         # Performer
         performer = None
@@ -100,13 +109,15 @@ def parse_immunizations_section(section_el: ET.Element, ref_map: Optional[Dict[s
             if assign_el is not None:
                 person = find_child(assign_el, "assignedPerson")
                 if person is not None:
-                    performer = {"name": get_text(find_child(person, "name"))}
+                    p_name = parse_name(find_child(person, "name")).get("full_name")
+                    if p_name:
+                        performer = {"name": p_name}
 
         entries.append({
             "vaccine": vaccine,
             "date": date_administered,
             "status": status_code,
-            "negation": negation_ind,
+            "negated": negation_ind,
             "refusal_reason": refusal_reason,
             "dose": dose,
             "route": route,

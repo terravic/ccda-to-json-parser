@@ -16,6 +16,7 @@ from ..utils.xml_utils import (
     get_ids,
     get_template_ids,
     get_text,
+    parse_id_element,
 )
 
 
@@ -192,7 +193,7 @@ def parse_patient_demographics(root: ET.Element) -> Dict[str, Any]:
             languages.append({
                 "language": get_attr(lang_code_el, "code"),
                 "mode": parse_code(mode_el),
-                "preferred": get_attr(pref_el, "value") == "true" if pref_el is not None else False,
+                "preferred": (get_attr(pref_el, "value") or "").strip().lower() == "true" if pref_el is not None else False,
                 "proficiency": parse_code(prof_el),
             })
         demographics["languages"] = languages
@@ -321,7 +322,7 @@ def parse_header(root: ET.Element) -> Dict[str, Any]:
     doc_code = parse_code(find_child(root, "code"))
     confidentiality = parse_code(find_child(root, "confidentialityCode"))
     language = get_attr(find_child(root, "languageCode"), "code")
-    set_id = get_ids(find_child(root, "setId")) if find_child(root, "setId") is not None else []
+    set_id = parse_id_element(find_child(root, "setId"))
     version_num = get_attr(find_child(root, "versionNumber"), "value")
     template_ids = get_template_ids(root)
 
@@ -332,7 +333,7 @@ def parse_header(root: ET.Element) -> Dict[str, Any]:
         "effective_time": effective_time,
         "confidentiality": confidentiality,
         "language": language,
-        "set_id": set_id[0] if set_id else None,
+        "set_id": set_id,
         "version_number": version_num,
         "template_ids": template_ids,
         "patient": parse_patient_demographics(root),

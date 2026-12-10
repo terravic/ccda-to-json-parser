@@ -22,6 +22,7 @@ from ..utils.xml_utils import (
     get_ids,
     get_template_ids,
     get_text,
+    has_template_id,
 )
 
 
@@ -85,7 +86,7 @@ def parse_problems_section(section_el: ET.Element, ref_map: Optional[Dict[str, s
                 code_val = rel_code.get("code") if rel_code else ""
 
                 # Problem Status Observation (33999-4 or 2.16.840.1.113883.10.20.22.4.6)
-                if code_val == "33999-4" or any("2.16.840.1.113883.10.20.22.4.6" in t for t in rel_tids):
+                if code_val == "33999-4" or has_template_id(rel_tids, "2.16.840.1.113883.10.20.22.4.6"):
                     status_val = parse_value_element(find_child(rel_obs, "value"))
                     if isinstance(status_val, dict) and status_val.get("display_name"):
                         clinical_status = status_val.get("display_name")
@@ -93,11 +94,11 @@ def parse_problems_section(section_el: ET.Element, ref_map: Optional[Dict[str, s
                         clinical_status = status_val.get("code")
 
                 # Age Observation (2.16.840.1.113883.10.20.22.4.31)
-                elif any("2.16.840.1.113883.10.20.22.4.31" in t for t in rel_tids) or code_val == "445518008":
+                elif has_template_id(rel_tids, "2.16.840.1.113883.10.20.22.4.31") or code_val == "445518008":
                     age_at_onset = parse_value_element(find_child(rel_obs, "value"))
 
-                # Health Status Observation (11323-3)
-                elif code_val == "11323-3":
+                # Health Status Observation (11323-3 or 2.16.840.1.113883.10.20.22.4.5)
+                elif code_val == "11323-3" or has_template_id(rel_tids, "2.16.840.1.113883.10.20.22.4.5"):
                     health_status = parse_value_element(find_child(rel_obs, "value"))
 
             entries.append({

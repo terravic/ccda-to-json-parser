@@ -2,7 +2,7 @@
 Modular Section Parsers and Section Router for C-CDA documents.
 """
 
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from .allergies import parse_allergies_section
@@ -26,8 +26,12 @@ TEMPLATE_MAP: Dict[str, str] = {
     "2.16.840.1.113883.10.20.22.2.1": "medications",
     "2.16.840.1.113883.10.20.22.2.1.1": "medications",
     "2.16.840.1.113883.10.20.22.2.38": "medications_administered",
+    "2.16.840.1.113883.10.20.22.2.11": "discharge_medications",
+    "2.16.840.1.113883.10.20.22.2.11.1": "discharge_medications",
     "2.16.840.1.113883.10.20.22.2.5": "problems",
     "2.16.840.1.113883.10.20.22.2.5.1": "problems",
+    "2.16.840.1.113883.10.20.22.2.24": "discharge_diagnoses",
+    "2.16.840.1.113883.10.20.22.2.45": "admission_diagnoses",
     "2.16.840.1.113883.10.20.22.2.2": "immunizations",
     "2.16.840.1.113883.10.20.22.2.2.1": "immunizations",
     "2.16.840.1.113883.10.20.22.2.4": "vital_signs",
@@ -58,6 +62,8 @@ LOINC_MAP: Dict[str, str] = {
     "29549-3": "medications_administered",
     "10183-2": "discharge_medications",
     "11450-4": "problems",
+    "11535-2": "discharge_diagnoses",
+    "46241-6": "admission_diagnoses",
     "11369-6": "immunizations",
     "8716-3": "vital_signs",
     "30954-2": "results",
@@ -93,6 +99,8 @@ PARSER_FUNCTIONS: Dict[str, Callable[[ET.Element, Optional[Dict[str, str]]], Dic
     "medications_administered": parse_medications_section,
     "discharge_medications": parse_medications_section,
     "problems": parse_problems_section,
+    "discharge_diagnoses": parse_problems_section,
+    "admission_diagnoses": parse_problems_section,
     "immunizations": parse_immunizations_section,
     "vital_signs": parse_vital_signs_section,
     "results": parse_results_section,
@@ -100,6 +108,10 @@ PARSER_FUNCTIONS: Dict[str, Callable[[ET.Element, Optional[Dict[str, str]]], Dic
     "procedures": parse_procedures_section,
     "social_history": parse_social_history_section,
 }
+
+KNOWN_SECTION_TYPES: FrozenSet[str] = frozenset(
+    set(TEMPLATE_MAP.values()) | set(LOINC_MAP.values()) | set(PARSER_FUNCTIONS.keys()) | {"generic_section"}
+)
 
 
 def identify_section_type(section_el: ET.Element) -> str:
@@ -130,7 +142,11 @@ def identify_section_type(section_el: ET.Element) -> str:
         if "admin" in title:
             return "medications_administered"
         return "medications"
-    if "problem" in title or "condition" in title or "diagnosis" in title:
+    if "problem" in title or "condition" in title or "diagnos" in title:
+        if "discharge" in title:
+            return "discharge_diagnoses"
+        if "admission" in title:
+            return "admission_diagnoses"
         return "problems"
     if "immuniz" in title or "vaccin" in title:
         return "immunizations"
@@ -162,7 +178,7 @@ def identify_section_type(section_el: ET.Element) -> str:
     return slug or "generic_section"
 
 
-def parse_section(section_el: ET.Element, ref_map: Optional[Dict[str, str]] = None) -> tuple[str, Dict[str, Any]]:
+def parse_section(section_el: ET.Element, ref_map: Optional[Dict[str, str]] = None) -> Tuple[str, Dict[str, Any]]:
     """
     Parses a section element using the appropriate specialized or generic parser.
     Returns (section_type_key, parsed_data_dict).

@@ -7,6 +7,7 @@ LOINC: 46240-8
 from typing import Any, Dict, List, Optional
 import xml.etree.ElementTree as ET
 
+from .header import parse_name
 from ..utils.code_utils import parse_code, parse_value_element
 from ..utils.date_utils import parse_effective_time
 from ..utils.narrative_utils import (
@@ -44,6 +45,7 @@ def parse_encounters_section(section_el: ET.Element, ref_map: Optional[Dict[str,
         enc_ids = get_ids(enc_el)
         enc_code = parse_code(find_child(enc_el, "code"))
         enc_time = parse_effective_time(find_child(enc_el, "effectiveTime"))
+        discharge_disposition = parse_code(find_child(enc_el, "dischargeDispositionCode"))
 
         if enc_code and not enc_code.get("display_name") and enc_code.get("reference_id") and ref_map:
             enc_code["display_name"] = ref_map.get(enc_code["reference_id"])
@@ -55,7 +57,7 @@ def parse_encounters_section(section_el: ET.Element, ref_map: Optional[Dict[str,
             if assign_el is not None:
                 person = find_child(assign_el, "assignedPerson")
                 p_code = parse_code(find_child(assign_el, "code"))
-                p_name = get_text(find_child(person, "name")) if person is not None else None
+                p_name = (parse_name(find_child(person, "name")).get("full_name") or None) if person is not None else None
                 performers.append({
                     "name": p_name,
                     "role": p_code,
@@ -75,23 +77,45 @@ def parse_encounters_section(section_el: ET.Element, ref_map: Optional[Dict[str,
                         "type": loc_code,
                     })
 
-        # Diagnoses / Indications in entryRelationship
+        # Diagnoses / Indications in entryRelationship (including R2.1 Encounter Diagnosis act->observation wrapper)
         diagnoses: List[Dict[str, Any]] = []
         for rel in find_children(enc_el, "entryRelationship"):
             obs = find_child(rel, "observation")
             act = find_child(rel, "act")
-            target = obs if obs is not None else act
-            if target is not None:
-                val = parse_value_element(find_child(target, "value"))
-                t_code = parse_code(find_child(target, "code"))
+            if obs is not None:
+                val = parse_value_element(find_child(obs, "value"))
+                if isinstance(val, dict) and not val.get("display_name") and val.get("reference_id") and ref_map:
+                    val["display_name"] = ref_map.get(val["reference_id"])
                 diagnoses.append({
-                    "code": t_code,
+                    "code": parse_code(find_child(obs, "code")),
                     "value": val,
                 })
+            elif act is not None:
+                nested_obs = [
+                    sub_obs
+                    for sub_rel in find_children(act, "entryRelationship")
+                    for sub_obs in [find_child(sub_rel, "observation")]
+                    if sub_obs is not None
+                ]
+                if nested_obs:
+                    for sub_obs in nested_obs:
+                        val = parse_value_element(find_child(sub_obs, "value"))
+                        if isinstance(val, dict) and not val.get("display_name") and val.get("reference_id") and ref_map:
+                            val["display_name"] = ref_map.get(val["reference_id"])
+                        diagnoses.append({
+                            "code": parse_code(find_child(sub_obs, "code")),
+                            "value": val,
+                        })
+                else:
+                    diagnoses.append({
+                        "code": parse_code(find_child(act, "code")),
+                        "value": parse_value_element(find_child(act, "value")),
+                    })
 
         entries.append({
             "encounter_type": enc_code,
             "date": enc_time,
+            "discharge_disposition": discharge_disposition,
             "performers": performers,
             "locations": locations,
             "diagnoses": diagnoses,

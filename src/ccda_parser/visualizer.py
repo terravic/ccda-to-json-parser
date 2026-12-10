@@ -19,14 +19,18 @@ specifications defined in DESIGN.md:
 import copy
 import html
 import json
+import math
 import os
 import re
 import subprocess
 import sys
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .dashboard_spec import MAPPING_SECTIONS, MOLECULAR_LIBRARY, VOCABULARY_REGISTRY
-from .parser import parse_ccda_file
+from .parser import collect_section_items, iter_section_dicts, parse_ccda_file
+from .utils.date_utils import is_valid_iso_date_or_ts as _is_iso_date_or_ts
+from .utils.xml_utils import has_template_id
 
 # Standard adult physiological reference intervals used when C-CDA Vital Signs omit <referenceRange>
 DEFAULT_VITAL_RANGES: Dict[str, Tuple[float, float]] = {
@@ -41,40 +45,77 @@ DEFAULT_VITAL_RANGES: Dict[str, Tuple[float, float]] = {
 }
 
 
+_GSETTINGS_THEME_CACHE: Dict[Tuple[str, str, str], Tuple[float, Optional[str]]] = {}
+_GSETTINGS_CACHE_TTL_SEC = 30.0
+
+
 def detect_host_system_theme() -> str:
     """
     Detect host desktop appearance preference ('light' or 'dark') from
     standard environment and desktop settings as a fallback for headless webviews.
+    Honors explicit light/dark env overrides, XDG_CONFIG_HOME, and guards/caches gsettings.
     """
     try:
-        gtk_theme = os.environ.get("GTK_THEME", "")
-        if "dark" in gtk_theme.lower():
-            return "dark"
+        gtk_theme = os.environ.get("GTK_THEME", "").strip().lower()
+        if gtk_theme:
+            if "dark" in gtk_theme:
+                return "dark"
+            if "light" in gtk_theme:
+                return "light"
 
-        colorfgbg = os.environ.get("COLORFGBG", "")
+        colorfgbg = os.environ.get("COLORFGBG", "").strip()
         if ";" in colorfgbg:
             bg_code = colorfgbg.rsplit(";", 1)[-1].strip()
-            if bg_code in ("0", "8"):
-                return "dark"
+            if bg_code.isdigit():
+                bg_num = int(bg_code)
+                return "dark" if (bg_num in (0, 8) or 0 <= bg_num <= 6) else "light"
 
         if sys.platform.startswith("linux"):
-            for cmd in (
-                ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-                ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
-            ):
-                try:
-                    res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
-                    if res.returncode == 0 and "dark" in res.stdout.lower():
-                        return "dark"
-                except Exception:
-                    pass
-
-            kde_cfg = os.path.expanduser("~/.config/kdeglobals")
-            if os.path.exists(kde_cfg):
+            config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+            kde_cfg = os.path.join(config_home, "kdeglobals")
+            if os.path.isfile(kde_cfg):
                 with open(kde_cfg, "r", encoding="utf-8", errors="ignore") as kf:
                     for line in kf:
-                        if line.strip().startswith("ColorScheme=") and "dark" in line.lower():
-                            return "dark"
+                        stripped = line.strip()
+                        if stripped.startswith("ColorScheme="):
+                            scheme_val = stripped.split("=", 1)[1].lower()
+                            if "dark" in scheme_val:
+                                return "dark"
+                            if "light" in scheme_val:
+                                return "light"
+
+            session_key = (
+                os.environ.get("DISPLAY", ""),
+                os.environ.get("WAYLAND_DISPLAY", ""),
+                os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
+            )
+            if any(session_key):
+                now = time.monotonic()
+                cached = _GSETTINGS_THEME_CACHE.get(session_key)
+                if cached and (now - cached[0]) < _GSETTINGS_CACHE_TTL_SEC:
+                    if cached[1] in ("dark", "light"):
+                        return cached[1]
+                else:
+                    detected: Optional[str] = None
+                    for cmd in (
+                        ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+                        ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+                    ):
+                        try:
+                            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
+                            if res.returncode == 0:
+                                out_low = res.stdout.lower()
+                                if "dark" in out_low:
+                                    detected = "dark"
+                                    break
+                                if "light" in out_low:
+                                    detected = "light"
+                                    break
+                        except Exception:
+                            pass
+                    _GSETTINGS_THEME_CACHE[session_key] = (now, detected)
+                    if detected in ("dark", "light"):
+                        return detected
     except Exception:
         pass
 
@@ -89,12 +130,6 @@ def _dedup(items: List[str]) -> List[str]:
             seen.add(item)
             out.append(item)
     return out
-
-
-def _is_iso_date_or_ts(val: Optional[str]) -> bool:
-    if not val or not isinstance(val, str):
-        return False
-    return bool(re.match(r"^\d{4}(-\d{2}(-\d{2}(T\d{2}:\d{2}(:\d{2})?([+-]\d{2}:\d{2}|Z)?)?)?)?$", val.strip()))
 
 
 def _extract_problem_concept(p: Dict[str, Any]) -> Dict[str, Any]:
@@ -191,33 +226,41 @@ def build_document_record(
             primary_mrn = str(ext)
             break
 
-    # Extract clinical section entries
-    allergies_list = (sections.get("allergies") or {}).get("entries") or []
-    meds_list = (
-        ((sections.get("medications") or {}).get("entries") or [])
-        + ((sections.get("discharge_medications") or {}).get("entries") or [])
+    # Extract clinical section entries (supporting duplicate canonical sections stored as list[dict])
+    allergies_list = collect_section_items(sections, ("allergies",), "entries")
+    meds_list = collect_section_items(
+        sections,
+        ("medications", "discharge_medications", "medications_administered"),
+        "entries",
     )
-    problems_list = (
-        ((sections.get("problems") or {}).get("entries") or [])
-        + ((sections.get("discharge_diagnoses") or {}).get("entries") or [])
+    problems_list = collect_section_items(
+        sections,
+        ("problems", "discharge_diagnoses", "admission_diagnoses"),
+        "entries",
     )
 
-    vitals_sec = sections.get("vital_signs") or {}
-    vitals_measurements = list(vitals_sec.get("measurements") or [])
-    if not vitals_measurements:
-        for panel in vitals_sec.get("panels") or []:
-            vitals_measurements.extend(panel.get("measurements") or [])
+    vitals_measurements: List[Dict[str, Any]] = []
+    for vitals_sec in iter_section_dicts(sections, ("vital_signs",)):
+        sec_m = list(vitals_sec.get("measurements") or [])
+        if sec_m:
+            vitals_measurements.extend(sec_m)
+        else:
+            for panel in vitals_sec.get("panels") or []:
+                vitals_measurements.extend(panel.get("measurements") or [])
 
-    labs_sec = sections.get("results") or {}
-    labs_list = list(labs_sec.get("results") or [])
-    if not labs_list:
-        for panel in labs_sec.get("panels") or []:
-            labs_list.extend(panel.get("results") or [])
+    labs_list: List[Dict[str, Any]] = []
+    for labs_sec in iter_section_dicts(sections, ("results",)):
+        sec_r = list(labs_sec.get("results") or [])
+        if sec_r:
+            labs_list.extend(sec_r)
+        else:
+            for panel in labs_sec.get("panels") or []:
+                labs_list.extend(panel.get("results") or [])
 
-    imm_list = (sections.get("immunizations") or {}).get("entries") or []
-    enc_list = (sections.get("encounters") or {}).get("entries") or []
-    proc_list = (sections.get("procedures") or {}).get("entries") or []
-    social_list = (sections.get("social_history") or {}).get("entries") or []
+    imm_list = collect_section_items(sections, ("immunizations",), "entries")
+    enc_list = collect_section_items(sections, ("encounters",), "entries")
+    proc_list = collect_section_items(sections, ("procedures",), "entries")
+    social_list = collect_section_items(sections, ("social_history",), "entries")
 
     # 1. Section x Vocabulary Matrix (8 rows x 7 vocabularies)
     heatmap_rows = [
@@ -260,8 +303,11 @@ def build_document_record(
             else:
                 record_code("Allergies", "snomed", sc, sname)
         atype = a.get("allergy_type") or {}
-        if atype.get("code"):
-            record_code("Allergies", "snomed", atype.get("code"), atype.get("display_name") or "Allergy Type")
+        if atype.get("code") and atype.get("code") != "ASSERTION":
+            atype_cs = (atype.get("code_system_name") or "").upper()
+            atype_oid = atype.get("code_system") or ""
+            if "SNOMED" in atype_cs or atype_oid == "2.16.840.1.113883.6.96" or not (atype_cs or atype_oid):
+                record_code("Allergies", "snomed", atype.get("code"), atype.get("display_name") or "Allergy Type")
         sev_top = a.get("severity")
         if isinstance(sev_top, dict) and sev_top.get("code"):
             record_code("Allergies", "snomed", sev_top.get("code"), sev_top.get("display_name") or "Severity")
@@ -284,7 +330,8 @@ def build_document_record(
         if mc:
             record_code("Medications", "rxnorm", mc, mname)
         dose = m.get("dose") or {}
-        if dose.get("value") is not None and not isinstance(dose.get("value"), (int, float)):
+        dose_val = dose.get("value")
+        if dose_val is not None and (isinstance(dose_val, bool) or not isinstance(dose_val, (int, float))):
             null_flavor_events.append(f"Non-numeric doseQuantity coerced safely: '{dose.get('formatted')}'")
         if dose.get("unit"):
             record_code("Medications", "ucum", str(dose.get("unit")), "Dose Unit")
@@ -393,7 +440,7 @@ def build_document_record(
         })
 
     # 2. Structural Validation & Conformance Records
-    has_us_realm = any("2.16.840.1.113883.10.20.22.1.1" in t for t in template_ids)
+    has_us_realm = has_template_id(template_ids, "2.16.840.1.113883.10.20.22.1.1")
     valid_doc_code = bool(doc_loinc and doc_loinc not in ("Unspecified", "00000-0"))
     valid_eff_time = _is_iso_date_or_ts(doc_date)
     valid_dob = _is_iso_date_or_ts(dob)
@@ -483,7 +530,8 @@ def build_document_record(
 
     enc_hdr = meta.get("encompassing_encounter") or {}
     if enc_hdr.get("location_name") or enc_hdr.get("code"):
-        enc_time = (enc_hdr.get("effective_time") or {}).get("low") or doc_date
+        enc_eff = enc_hdr.get("effective_time")
+        enc_time = (enc_eff.get("low") if isinstance(enc_eff, dict) else enc_eff) or doc_date
         enc_ext = ((enc_hdr.get("ids") or [{}])[0]).get("extension") or (enc_hdr.get("code") or {}).get("code") or "ENC"
         provenance_records.append({
             "role": "Encompassing Encounter",
@@ -508,7 +556,7 @@ def build_document_record(
         if not isinstance(val_obj, dict):
             return
         raw_v = val_obj.get("value")
-        if not isinstance(raw_v, (int, float)):
+        if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
             return
         num_v = float(raw_v)
         unit = str(val_obj.get("unit") or "")
@@ -518,9 +566,9 @@ def build_document_record(
         if isinstance(ref_obj, dict):
             low_d = ref_obj.get("low")
             high_d = ref_obj.get("high")
-            if isinstance(low_d, dict) and isinstance(low_d.get("value"), (int, float)):
+            if isinstance(low_d, dict) and isinstance(low_d.get("value"), (int, float)) and not isinstance(low_d.get("value"), bool):
                 ref_low = float(low_d["value"])
-            if isinstance(high_d, dict) and isinstance(high_d.get("value"), (int, float)):
+            if isinstance(high_d, dict) and isinstance(high_d.get("value"), (int, float)) and not isinstance(high_d.get("value"), bool):
                 ref_high = float(high_d["value"])
 
         if ref_low is None and ref_high is None and code in DEFAULT_VITAL_RANGES:
@@ -599,8 +647,6 @@ def build_document_record(
         ("hub_procs_imm", "Procedures & Vaccines", proc_list + imm_list + enc_list, "#4F46E5"),
     ]
     active_hubs = [(hid, hlabel, hitems, hcol) for (hid, hlabel, hitems, hcol) in domain_defs if len(hitems) > 0]
-
-    import math
 
     problem_node_by_code: Dict[str, str] = {}
     for h_idx, (hid, hlabel, hitems, hcol) in enumerate(active_hubs):
@@ -716,7 +762,16 @@ def build_document_record(
                 concept = (item.get("test") if is_lab else item.get("vital_sign")) or {}
                 lbl = concept.get("display_name") or ("Lab Result" if is_lab else "Vital Sign")
                 val_d = item.get("value") or {}
-                v_fmt = val_d.get("formatted") if isinstance(val_d, dict) else "Missing Value"
+                if isinstance(val_d, dict):
+                    raw_val = val_d.get("value")
+                    v_fmt = (
+                        val_d.get("formatted")
+                        or val_d.get("display_name")
+                        or (str(raw_val) if raw_val is not None else None)
+                        or val_d.get("null_flavor")
+                    )
+                else:
+                    v_fmt = "Missing Value"
                 interp = ((item.get("interpretation") or {}).get("code") or "").upper()
                 col = "#E11D48" if interp in ("H", "HH", "L", "LL", "A") else (
                     "#D97706" if not val_d else "#059669"
@@ -852,11 +907,23 @@ def build_document_record(
             "date": qm["date"],
             "state": qm["state"],
         })
-    # Also surface qualitative/missing-value labs so sample_4 anomalies are explicitly visible
+    # Also surface qualitative/boolean/missing-value labs so non-numeric and sample_4 anomalies are explicitly visible
     for l in labs_list:
-        if not isinstance(l.get("value"), dict) or not isinstance((l.get("value") or {}).get("value"), (int, float)):
+        val_d = l.get("value")
+        raw_val = val_d.get("value") if isinstance(val_d, dict) else None
+        is_numeric = isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool)
+        if not is_numeric:
             t = l.get("test") or {}
-            v_raw = (l.get("value") or {}).get("formatted") if isinstance(l.get("value"), dict) else "MISSING <value>"
+            if isinstance(val_d, dict):
+                v_raw = (
+                    val_d.get("formatted")
+                    or val_d.get("display_name")
+                    or (str(raw_val) if raw_val is not None else None)
+                    or val_d.get("null_flavor")
+                    or "MISSING <value>"
+                )
+            else:
+                v_raw = str(val_d) if val_d is not None else "MISSING <value>"
             obs_rows.append({
                 "domain": "Lab",
                 "name": t.get("display_name") or "Laboratory Observation",
@@ -864,7 +931,7 @@ def build_document_record(
                 "value": str(v_raw),
                 "range": "-",
                 "date": l.get("date") or doc_date,
-                "state": "warning",
+                "state": "warning" if v_raw == "MISSING <value>" else "nominal",
             })
 
     proc_imm_rows = []
@@ -968,7 +1035,7 @@ def _collect_workspace_documents(project_root: str) -> List[Dict[str, Any]]:
         return docs
 
     for fname in sorted(os.listdir(samples_dir)):
-        if not fname.lower().endswith(".xml"):
+        if not fname.lower().endswith((".xml", ".ccda", ".cda")):
             continue
         fpath = os.path.join(samples_dir, fname)
         try:
@@ -1006,42 +1073,21 @@ def generate_workspace_dashboard_html(project_root: Optional[str] = None) -> str
 
 def generate_patient_dashboard_html(
     data: Dict[str, Any],
-    title: str = "Clinical Summary Dashboard",
+    title: Optional[str] = None,
     raw_input: Optional[str] = None,
     input_filename: Optional[str] = None,
 ) -> str:
     """
-    Generate a self-contained DESIGN.md-compliant HTML5 dashboard for a specific parsed C-CDA document,
-    while also attaching empirical workspace comparison records when available.
+    Generate a self-contained DESIGN.md-compliant HTML5 dashboard strictly scoped
+    to the caller's parsed C-CDA document (no implicit workspace sample attachment).
     """
-    project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    if not raw_input:
-        sample_path = os.path.join(project_root, "samples", "sample_1_continuity_of_care_document.xml")
-        if os.path.exists(sample_path):
-            try:
-                with open(sample_path, "r", encoding="utf-8", errors="replace") as f:
-                    raw_input = f.read()
-                input_filename = input_filename or "sample_1_continuity_of_care_document.xml"
-            except Exception:
-                raw_input = "<ClinicalDocument/>"
-        else:
-            raw_input = "<ClinicalDocument/>"
+    raw_xml = raw_input if raw_input is not None else "<ClinicalDocument/>"
+    filename = input_filename or "clinical_document.xml"
 
-    if not input_filename:
-        input_filename = "clinical_document.xml"
-
-    primary_doc = build_document_record(data, raw_input, input_filename, doc_key=input_filename)
-    workspace_docs = _collect_workspace_documents(project_root)
-
-    # Place primary_doc first and include other distinct workspace documents for cohort comparison
-    combined_docs = [primary_doc]
-    for wd in workspace_docs:
-        if wd["filename"] != primary_doc["filename"]:
-            combined_docs.append(wd)
-
-    page_title = f"{primary_doc['patient_name']} - {primary_doc['doc_title']} | HL7 C-CDA to JSON Mapping Matrix"
+    primary_doc = build_document_record(data, raw_xml, filename, doc_key=filename)
+    page_title = title or f"{primary_doc['patient_name']} - {primary_doc['doc_title']} | HL7 C-CDA to JSON Mapping Matrix"
     return _render_dashboard_html(
-        documents=combined_docs,
+        documents=[primary_doc],
         active_doc_key=primary_doc["key"],
         page_title=page_title,
     )
@@ -1070,8 +1116,15 @@ def _render_dashboard_html(
         "molecules": MOLECULAR_LIBRARY,
     }
 
-    # Prevent </script> injection inside embedded JSON
-    bundle_json = json.dumps(bundle, ensure_ascii=False).replace("</", "<\\/")
+    # Escape HTML/JS-sensitive sequences inside <script type="application/json">
+    bundle_json = (
+        json.dumps(bundle, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
     escaped_title = html.escape(page_title)
 
     return f"""<!DOCTYPE html>
@@ -1878,6 +1931,21 @@ def _render_dashboard_html(
       border-radius: 2px;
     }}
 
+    .upload-error-banner {{
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 14px;
+      margin-bottom: 12px;
+      border: 1px solid var(--viz-rose);
+      border-radius: var(--radius-ctrl);
+      background-color: var(--surface);
+      color: var(--viz-rose);
+      font-size: 13px;
+      font-weight: 500;
+    }}
+
     .hidden {{
       display: none !important;
     }}
@@ -1950,6 +2018,7 @@ def _render_dashboard_html(
 
   <!-- MAIN SINGLE-LEVEL BENTO WORKSPACE -->
   <main class="workspace-container">
+    <div id="upload-error-banner" class="upload-error-banner hidden" role="alert"></div>
 
     <!-- ROW 1: EMPIRICAL TELEMETRY & CONFORMANCE STRIP -->
     <section class="bento-row bento-telemetry" aria-label="Document Telemetry Summary">
@@ -2315,17 +2384,40 @@ def _render_dashboard_html(
         .replace(/&/g, "&amp;")
         .replace(/</g, "&lt;")
         .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
     }}
 
     function escapeRegExp(str) {{
       return str.replace(/[.*+?^${{}}()|[\\]\\\\]/g, "\\\\$&");
     }}
 
-    function highlightText(escapedStr, query) {{
-      if (!query) return escapedStr;
-      const re = new RegExp("(" + escapeRegExp(escapeHtml(query)) + ")", "gi");
-      return escapedStr.replace(re, '<mark class="search-hit">$1</mark>');
+    function safeNum(v, fallback) {{
+      const n = Number(v);
+      return Number.isFinite(n) ? n : (fallback || 0);
+    }}
+
+    function safeCssColor(c, fallback) {{
+      const s = String(c || "").trim();
+      if (/^#[0-9a-fA-F]{{3,8}}$/.test(s) || /^rgb\\(\\s*\\d+\\s*,\\s*\\d+\\s*,\\s*\\d+\\s*\\)$/.test(s)) {{
+        return s;
+      }}
+      return fallback || PALETTE.teal;
+    }}
+
+    function highlightRawText(rawStr, query) {{
+      const s = String(rawStr === null || rawStr === undefined ? "" : rawStr);
+      if (!query) return escapeHtml(s);
+      const re = new RegExp(escapeRegExp(query), "gi");
+      let out = "";
+      let last = 0;
+      let m;
+      while ((m = re.exec(s)) !== null) {{
+        if (m[0].length === 0) break;
+        out += escapeHtml(s.slice(last, m.index)) + '<mark class="search-hit">' + escapeHtml(m[0]) + "</mark>";
+        last = m.index + m[0].length;
+      }}
+      return out + escapeHtml(s.slice(last));
     }}
 
     // =========================================================================
@@ -2710,15 +2802,17 @@ def _render_dashboard_html(
         );
 
         cols.forEach(function (colName, cIdx) {{
-          const cell = (cells[rIdx] && cells[rIdx][cIdx]) || {{ count: 0, examples: [] }};
-          const norm = cell.count === 0 ? 0 : Math.min(1, cell.count / maxCount);
+          const rawCell = (cells[rIdx] && cells[rIdx][cIdx]) || {{ count: 0, examples: [] }};
+          const cellCount = safeNum(rawCell.count, 0);
+          const cellExamples = Array.isArray(rawCell.examples) ? rawCell.examples : [];
+          const norm = cellCount === 0 ? 0 : Math.min(1, cellCount / maxCount);
           const fill = heatmapRampColor(norm, tc.surface);
           const cx = padL + cIdx * cellW;
-          const textFill = cell.count === 0 ? tc.textSecondary : (norm > 0.25 ? "#FFFFFF" : tc.textPrimary);
-          const exStr = cell.examples && cell.examples.length
-            ? cell.examples.join(" | ")
+          const textFill = cellCount === 0 ? tc.textSecondary : (norm > 0.25 ? "#FFFFFF" : tc.textPrimary);
+          const exStr = cellExamples.length
+            ? cellExamples.join(" | ")
             : "0 codes in this section";
-          const tip = rowName + " x " + colName + ": " + cell.count + " code(s) - " + exStr;
+          const tip = rowName + " x " + colName + ": " + cellCount + " code(s) - " + exStr;
 
           parts.push(
             '<g class="hm-cell" data-tip="' + escapeHtml(tip) + '" style="cursor:pointer">' +
@@ -2727,7 +2821,7 @@ def _render_dashboard_html(
             '" rx="4" fill="' + fill + '" stroke="' + tc.border + '" stroke-width="1"/>' +
             '<text x="' + (cx + cellW / 2).toFixed(1) + '" y="' + (ry + cellH / 2 + 3.5).toFixed(1) +
             '" fill="' + textFill + '" font-family="IBM Plex Mono, monospace" font-size="10.5" font-weight="500" text-anchor="middle">' +
-            cell.count + '</text></g>'
+            cellCount + '</text></g>'
           );
         }});
       }});
@@ -2770,11 +2864,16 @@ def _render_dashboard_html(
         const s = nodeMap[e.source];
         const t = nodeMap[e.target];
         if (!s || !t) return;
+        const sx = safeNum(s.x, 0);
+        const sy = safeNum(s.y, 0);
+        const tx2 = safeNum(t.x, 0);
+        const ty2 = safeNum(t.y, 0);
+        const eCol = safeCssColor(e.color, PALETTE.teal);
         const dash = e.kind === "INDICATED_FOR" ? ' stroke-dasharray="4 3"' : "";
         const opacity = e.kind === "INDICATED_FOR" ? "0.75" : "0.38";
         edgeParts.push(
-          '<line x1="' + s.x + '" y1="' + s.y + '" x2="' + t.x + '" y2="' + t.y +
-          '" stroke="' + e.color + '" stroke-opacity="' + opacity + '" stroke-width="1.5"' + dash + '/>'
+          '<line x1="' + sx + '" y1="' + sy + '" x2="' + tx2 + '" y2="' + ty2 +
+          '" stroke="' + eCol + '" stroke-opacity="' + opacity + '" stroke-width="1.5"' + dash + '/>'
         );
       }});
 
@@ -2783,20 +2882,23 @@ def _render_dashboard_html(
         const isRoot = n.ring === 0;
         const isHub = n.ring === 1;
         const r = isRoot ? 20 : (isHub ? 13 : 9);
+        const nx = safeNum(n.x, 0);
+        const ny = safeNum(n.y, 0);
+        const nCol = safeCssColor(n.color, PALETTE.teal);
         const isSelected = n.id === state.graph.selectedNodeId;
         const outerRing = isSelected
-          ? '<circle cx="' + n.x + '" cy="' + n.y + '" r="' + (r + 4) + '" fill="none" stroke="' + tc.textPrimary + '" stroke-width="1.25"/>'
+          ? '<circle cx="' + nx + '" cy="' + ny + '" r="' + (r + 4) + '" fill="none" stroke="' + tc.textPrimary + '" stroke-width="1.25"/>'
           : "";
         const fontSize = isRoot ? "11.5" : (isHub ? "10.5" : "9.8");
-        const labelY = n.y + r + 12;
+        const labelY = ny + r + 12;
         const subY = labelY + 11;
 
         nodeParts.push(
           '<g class="graph-node" data-node-id="' + escapeHtml(n.id) + '" style="cursor:pointer">' +
           outerRing +
-          '<circle cx="' + n.x + '" cy="' + n.y + '" r="' + r + '" fill="' + n.color + '" fill-opacity="' + (isRoot ? "0.95" : "0.88") + '" stroke="' + tc.surface + '" stroke-width="1.5"/>' +
-          '<text x="' + n.x + '" y="' + labelY + '" fill="' + tc.textPrimary + '" font-family="DM Sans, sans-serif" font-size="' + fontSize + '" font-weight="' + (isHub || isRoot ? "600" : "500") + '" text-anchor="middle">' + escapeHtml(n.label) + '</text>' +
-          '<text x="' + n.x + '" y="' + subY + '" fill="' + tc.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="9" text-anchor="middle">' + escapeHtml(n.sublabel || "") + '</text>' +
+          '<circle cx="' + nx + '" cy="' + ny + '" r="' + r + '" fill="' + nCol + '" fill-opacity="' + (isRoot ? "0.95" : "0.88") + '" stroke="' + tc.surface + '" stroke-width="1.5"/>' +
+          '<text x="' + nx + '" y="' + labelY + '" fill="' + tc.textPrimary + '" font-family="DM Sans, sans-serif" font-size="' + fontSize + '" font-weight="' + (isHub || isRoot ? "600" : "500") + '" text-anchor="middle">' + escapeHtml(n.label) + '</text>' +
+          '<text x="' + nx + '" y="' + subY + '" fill="' + tc.textSecondary + '" font-family="IBM Plex Mono, monospace" font-size="9" text-anchor="middle">' + escapeHtml(n.sublabel || "") + '</text>' +
           '</g>'
         );
       }});
@@ -3229,14 +3331,14 @@ def _render_dashboard_html(
         metaBar.innerHTML =
           '<div><strong>Standard Clinical Terminologies &amp; OID Registry</strong> - Live code counts extracted from <span class="mono">' +
           escapeHtml(doc.filename) + '</span></div>' +
-          '<div class="mono">' + doc.total_resolved_codes + ' Total Resolved Concepts</div>';
+          '<div class="mono">' + escapeHtml(doc.total_resolved_codes) + ' Total Resolved Concepts</div>';
 
         const vBody = document.getElementById("vocab-matrix-body");
         vBody.innerHTML = (doc.code_systems || []).map(function (cs) {{
           const cnt = (cs.codes || []).length;
           const stClass = cnt > 0 ? "passing" : "";
           const codeListHtml = cnt > 0
-            ? cs.codes.map(function (c) {{ return '<span class="status-token" style="margin:2px 4px 2px 0;color:var(--text-primary)">' + highlightText(escapeHtml(c), q) + "</span>"; }}).join("")
+            ? cs.codes.map(function (c) {{ return '<span class="status-token" style="margin:2px 4px 2px 0;color:var(--text-primary)">' + highlightRawText(c, q) + "</span>"; }}).join("")
             : '<span style="color:var(--text-secondary)">0 occurrences in active file</span>';
           return "<tr>" +
             '<td style="font-weight:600">' + escapeHtml(cs.name) + "</td>" +
@@ -3261,8 +3363,8 @@ def _render_dashboard_html(
         if (secId === "full_files") return JSON.stringify(pd, null, 2);
         if (secId === "header_demographics") return JSON.stringify({{ document_meta: pd.document_meta, patient: pd.patient }}, null, 2);
         if (secId === "allergies") return JSON.stringify(secs.allergies || {{ info: "No allergies section in active document" }}, null, 2);
-        if (secId === "medications") return JSON.stringify(secs.medications || secs.discharge_medications || {{ info: "No medications section" }}, null, 2);
-        if (secId === "problems") return JSON.stringify(secs.problems || secs.discharge_diagnoses || {{ info: "No problems section" }}, null, 2);
+        if (secId === "medications") return JSON.stringify(secs.medications || secs.discharge_medications || secs.medications_administered || {{ info: "No medications section" }}, null, 2);
+        if (secId === "problems") return JSON.stringify(secs.problems || secs.discharge_diagnoses || secs.admission_diagnoses || {{ info: "No problems section" }}, null, 2);
         if (secId === "vital_signs") return JSON.stringify(secs.vital_signs || {{ info: "No vital signs section" }}, null, 2);
         if (secId === "results") return JSON.stringify(secs.results || {{ info: "No lab results section" }}, null, 2);
         if (secId === "immunizations") return JSON.stringify(secs.immunizations || {{ info: "No immunizations section" }}, null, 2);
@@ -3291,10 +3393,8 @@ def _render_dashboard_html(
         '<div class="mono">LOINC: ' + escapeHtml(isFull ? doc.doc_loinc : sec.loinc) +
         ' | Template: ' + escapeHtml(isFull ? doc.filename : sec.cda_template) + '</div>';
 
-      const xmlEsc = escapeHtml(xmlSource);
-      const jsonEsc = escapeHtml(jsonSource);
-      document.querySelector("#xml-code-pre code").innerHTML = highlightText(xmlEsc, q);
-      document.querySelector("#json-code-pre code").innerHTML = highlightText(jsonEsc, q);
+      document.querySelector("#xml-code-pre code").innerHTML = highlightRawText(xmlSource, q);
+      document.querySelector("#json-code-pre code").innerHTML = highlightRawText(jsonSource, q);
 
       // Filter conversion rules across all sections if search query is active, otherwise show active section
       let fieldsToRender = sec.fields || [];
@@ -3319,24 +3419,24 @@ def _render_dashboard_html(
       }} else {{
         rBody.innerHTML = fieldsToRender.map(function (f) {{
           return "<tr>" +
-            '<td style="color:var(--viz-teal)">' + highlightText(escapeHtml(f.xml_path), q) + "</td>" +
-            '<td style="color:var(--viz-emerald)">' + highlightText(escapeHtml(f.json_path), q) + "</td>" +
+            '<td style="color:var(--viz-teal)">' + highlightRawText(f.xml_path, q) + "</td>" +
+            '<td style="color:var(--viz-emerald)">' + highlightRawText(f.json_path, q) + "</td>" +
             "<td>" + escapeHtml(f.data_type) + "</td>" +
-            "<td>" + highlightText(escapeHtml(f.code_system), q) + "</td>" +
-            '<td class="prose-cell"><div>' + highlightText(escapeHtml(f.description), q) +
+            "<td>" + highlightRawText(f.code_system, q) + "</td>" +
+            '<td class="prose-cell"><div>' + highlightRawText(f.description, q) +
             '</div><div style="color:var(--text-secondary);font-size:11.5px;margin-top:2px">Rule: ' +
-            highlightText(escapeHtml(f.rules), q) + "</div></td></tr>";
+            highlightRawText(f.rules, q) + "</div></td></tr>";
         }}).join("");
       }}
 
-      // Update search hit counter badge
+      // Update search hit counter badge against raw source text (not escaped HTML entities)
       const badge = document.getElementById("search-hit-badge");
       if (!q) {{
         badge.classList.add("hidden");
       }} else {{
-        const re = new RegExp(escapeRegExp(escapeHtml(q)), "gi");
-        const xHits = (xmlEsc.match(re) || []).length;
-        const jHits = (jsonEsc.match(re) || []).length;
+        const re = new RegExp(escapeRegExp(q), "gi");
+        const xHits = (String(xmlSource || "").match(re) || []).length;
+        const jHits = (String(jsonSource || "").match(re) || []).length;
         const total = xHits + jHits + fieldsToRender.length;
         badge.classList.remove("hidden");
         badge.className = "search-badge " + (total > 0 ? "has-hits" : "no-hits");
@@ -3387,25 +3487,259 @@ def _render_dashboard_html(
       refreshAllViewsPreserveViewport();
     }};
 
-    // Client-side lightweight C-CDA XML / JSON loader for offline local file inspection
+    function showUploadErrorBanner(message) {{
+      const banner = document.getElementById("upload-error-banner");
+      if (!banner) return;
+      banner.textContent = String(message || "Unable to load uploaded file.");
+      banner.classList.remove("hidden");
+    }}
+
+    function clearUploadErrorBanner() {{
+      const banner = document.getElementById("upload-error-banner");
+      if (!banner) return;
+      banner.textContent = "";
+      banner.classList.add("hidden");
+    }}
+
+    function collectSectionItemsClient(sections, keys, itemKey) {{
+      const out = [];
+      if (!sections || typeof sections !== "object") return out;
+      keys.forEach(function (k) {{
+        const sec = sections[k];
+        if (!sec) return;
+        const arr = Array.isArray(sec) ? sec : [sec];
+        arr.forEach(function (s) {{
+          if (s && Array.isArray(s[itemKey])) {{
+            s[itemKey].forEach(function (item) {{ out.push(item); }});
+          }}
+        }});
+      }});
+      return out;
+    }}
+
+    function buildEmptyClientDocRecord(overrides) {{
+      const vocabReg = Array.isArray(BUNDLE.vocabulary_registry) ? BUNDLE.vocabulary_registry : [];
+      const hmRows = ["Header", "Allergies", "Medications", "Problems", "Vital Signs", "Lab Results", "Immunizations", "Procedures & Visits"];
+      const hmCols = vocabReg.map(function (r) {{ return r.name; }});
+      const hmCells = hmRows.map(function () {{
+        return hmCols.map(function () {{ return {{ count: 0, examples: [] }}; }});
+      }});
+      const emptyCodeSystems = vocabReg.map(function (reg) {{
+        return {{
+          key: reg.key,
+          name: reg.name,
+          oid: reg.oid,
+          category: reg.category,
+          color_role: reg.color_role,
+          hex: reg.hex,
+          desc: reg.desc,
+          codes: []
+        }};
+      }});
+      const rec = {{
+        key: "uploaded_document",
+        filename: "uploaded_document",
+        doc_title: "Clinical Document",
+        doc_loinc: "Unspecified",
+        doc_loinc_name: "Clinical Document",
+        doc_id: "Unspecified",
+        doc_date: "Unspecified",
+        patient_name: "Unidentified Patient",
+        dob: "Unspecified",
+        gender: "Unspecified",
+        mrn: "Unspecified",
+        conformance: "PASS",
+        warn_count: 0,
+        crit_count: 0,
+        null_flavor_count: 0,
+        section_count: 0,
+        total_resolved_codes: 0,
+        counts: {{
+          allergies: 0,
+          medications: 0,
+          problems: 0,
+          vitals: 0,
+          labs: 0,
+          procedures: 0,
+          immunizations: 0,
+          encounters: 0
+        }},
+        code_systems: emptyCodeSystems,
+        heatmap: {{
+          rows: hmRows,
+          cols: hmCols,
+          cells: hmCells
+        }},
+        validation_records: [],
+        provenance_records: [],
+        quantitative_metrics: [],
+        relationship_graph: {{
+          nodes: [],
+          edges: []
+        }},
+        active_molecules: ["ccda_schema_topology"],
+        clinical_tables: {{
+          medications: [],
+          allergies: [],
+          problems: [],
+          observations: [],
+          activities: []
+        }},
+        raw_xml: "",
+        parsed_data: {{}}
+      }};
+      Object.assign(rec, overrides || {{}});
+      if (!rec.relationship_graph.nodes.length) {{
+        rec.relationship_graph.nodes = [{{
+          id: "patient_root",
+          label: rec.patient_name,
+          sublabel: formatPatientIdBadge(rec.mrn),
+          category: "patient",
+          state: "nominal",
+          color: PALETTE.teal,
+          ring: 0,
+          x: 0,
+          y: 0,
+          detail: rec.patient_name + " | DOB: " + rec.dob + " | Sex: " + rec.gender + " | Source: " + rec.filename
+        }}];
+      }}
+      return rec;
+    }}
+
+    // Client-side isolated C-CDA XML / JSON loader (never clones prior patient state)
     function parseUploadedFile(filename, content) {{
       if (filename.toLowerCase().endsWith(".json")) {{
         const parsed = JSON.parse(content);
-        const pat = parsed.patient || {{}};
-        const sum = parsed.summary || {{}};
-        const pName = (pat.name || {{}}).full_name || sum.patient_name || "Loaded JSON Patient";
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {{
+          throw new Error("Uploaded JSON must be a parsed C-CDA object.");
+        }}
+        const meta = parsed.document_meta && typeof parsed.document_meta === "object" ? parsed.document_meta : {{}};
+        const pat = parsed.patient && typeof parsed.patient === "object" ? parsed.patient : {{}};
+        const sum = parsed.summary && typeof parsed.summary === "object" ? parsed.summary : {{}};
+        const secs = parsed.sections && typeof parsed.sections === "object" ? parsed.sections : {{}};
+
+        const pName = (pat.name && pat.name.full_name) || sum.patient_name || "Loaded JSON Patient";
         const pDob = pat.birth_time || sum.date_of_birth || "Unspecified";
-        const pGender = (pat.gender || {{}}).display_name || sum.gender || "Unspecified";
-        const pIds = pat.ids || [];
+        const pGender = (pat.gender && (pat.gender.display_name || pat.gender.code)) || sum.gender || "Unspecified";
+        const pIds = Array.isArray(pat.ids) ? pat.ids : [];
         const pMrn = (pIds[0] && pIds[0].extension) || "Unspecified";
-        const newDoc = Object.assign({{}}, getActiveDoc(), {{
+        const docType = meta.document_type && typeof meta.document_type === "object" ? meta.document_type : {{}};
+        const docIdObj = meta.document_id && typeof meta.document_id === "object" ? meta.document_id : {{}};
+
+        const allergies = collectSectionItemsClient(secs, ["allergies"], "entries");
+        const meds = collectSectionItemsClient(secs, ["medications", "discharge_medications", "medications_administered"], "entries");
+        const probs = collectSectionItemsClient(secs, ["problems", "discharge_diagnoses", "admission_diagnoses"], "entries");
+        const vitals = collectSectionItemsClient(secs, ["vital_signs"], "measurements");
+        const labs = collectSectionItemsClient(secs, ["results"], "results");
+        const procs = collectSectionItemsClient(secs, ["procedures"], "entries");
+        const imms = collectSectionItemsClient(secs, ["immunizations"], "entries");
+        const encs = collectSectionItemsClient(secs, ["encounters"], "entries");
+
+        const medsRows = meds.map(function (m) {{
+          const med = (m && m.medication) || {{}};
+          return {{
+            name: med.display_name || (med.null_flavor ? ("Uncoded Medication (nullFlavor=" + med.null_flavor + ")") : "Unspecified Entry"),
+            code: med.code || med.null_flavor || "-",
+            system: med.code_system_name || "-",
+            dose: (m.dose && m.dose.formatted) || "-",
+            route: (m.route && m.route.display_name) || "-",
+            schedule: (m.schedule && m.schedule.period && m.schedule.period.human_readable) || "-",
+            status: m.status || "unknown",
+            state: med.code ? "passing" : "warning"
+          }};
+        }});
+        const allergyRows = allergies.map(function (a) {{
+          const sub = (a && a.substance) || {{}};
+          const rxs = Array.isArray(a.reactions) ? a.reactions : [];
+          const rxNames = rxs.map(function (r) {{ return (r.reaction && r.reaction.display_name) || ""; }}).filter(Boolean);
+          const sevNames = rxs.map(function (r) {{ return (r.severity && r.severity.display_name) || ""; }}).filter(Boolean);
+          if (!sevNames.length && a.severity && a.severity.display_name) sevNames.push(a.severity.display_name);
+          return {{
+            substance: sub.display_name || (sub.null_flavor ? ("NullFlavor (" + sub.null_flavor + ")") : "Unspecified"),
+            code: sub.code || sub.null_flavor || "-",
+            system: sub.code_system_name || "-",
+            reaction: rxNames.join(", ") || "-",
+            severity: sevNames.join(", ") || "Unspecified",
+            onset: (a.effective_time && a.effective_time.low) || (typeof a.effective_time === "string" ? a.effective_time : "-"),
+            status: a.status || "active",
+            state: "nominal"
+          }};
+        }});
+        const probRows = probs.map(function (p) {{
+          const pr = (p && p.problem) || {{}};
+          const trs = Array.isArray(pr.translations) ? pr.translations : [];
+          return {{
+            condition: pr.display_name || "Condition",
+            snomed: pr.code || "-",
+            crosswalk: trs.map(function (t) {{ return t.code; }}).filter(Boolean).join(", ") || "-",
+            onset: (p.effective_time && p.effective_time.low) || (typeof p.effective_time === "string" ? p.effective_time : "-"),
+            status: p.status || "active",
+            state: "passing"
+          }};
+        }});
+        const obsRows = vitals.map(function (v) {{
+          const vs = (v && v.vital_sign) || {{}};
+          const val = (v && v.value) || {{}};
+          return {{
+            domain: "Vital",
+            name: vs.display_name || "Vital Sign",
+            loinc: vs.code || "-",
+            value: val.formatted || (val.value !== undefined && val.value !== null ? String(val.value) : "-"),
+            range: "-",
+            date: v.date || "-",
+            state: "nominal"
+          }};
+        }}).concat(labs.map(function (l) {{
+          const t = (l && l.test) || {{}};
+          const val = (l && l.value) || {{}};
+          return {{
+            domain: "Lab",
+            name: t.display_name || "Lab Assay",
+            loinc: t.code || "-",
+            value: val.formatted || val.display_name || (val.value !== undefined && val.value !== null ? String(val.value) : "MISSING <value>"),
+            range: "-",
+            date: l.date || "-",
+            state: "nominal"
+          }};
+        }}));
+
+        const newDoc = buildEmptyClientDocRecord({{
           key: filename,
           filename: filename,
           patient_name: pName,
           dob: pDob,
           gender: pGender,
           mrn: pMrn,
-          doc_title: (parsed.document_meta || {{}}).title || filename,
+          doc_title: meta.title || filename,
+          doc_loinc: docType.code || "Unspecified",
+          doc_loinc_name: docType.display_name || meta.title || filename,
+          doc_id: docIdObj.extension || docIdObj.root || "Unspecified",
+          doc_date: meta.effective_time || "Unspecified",
+          section_count: Object.keys(secs).length,
+          counts: {{
+            allergies: allergies.length,
+            medications: meds.length,
+            problems: probs.length,
+            vitals: vitals.length,
+            labs: labs.length,
+            procedures: procs.length,
+            immunizations: imms.length,
+            encounters: encs.length
+          }},
+          provenance_records: [{{
+            role: "Uploaded JSON",
+            actor: meta.title || filename,
+            identifier: docIdObj.extension || docIdObj.root || "Client Upload",
+            timestamp: meta.effective_time || "Unspecified",
+            xpath: "document_meta"
+          }}],
+          clinical_tables: {{
+            medications: medsRows,
+            allergies: allergyRows,
+            problems: probRows,
+            observations: obsRows,
+            activities: []
+          }},
           raw_xml: "<!-- Loaded directly from JSON payload: " + filename + " -->",
           parsed_data: parsed
         }});
@@ -3413,8 +3747,14 @@ def _render_dashboard_html(
         return;
       }}
 
-      // Parse C-CDA XML via browser DOMParser
+      // Parse C-CDA XML via browser DOMParser and fail closed on malformed XML
       const dom = new DOMParser().parseFromString(content, "application/xml");
+      const hasParseErr = dom.getElementsByTagName("parsererror").length > 0 ||
+        (typeof dom.getElementsByTagNameNS === "function" && dom.getElementsByTagNameNS("*", "parsererror").length > 0);
+      if (hasParseErr) {{
+        throw new Error("Malformed XML document: unable to parse.");
+      }}
+
       const titleEl = dom.getElementsByTagName("title")[0];
       const patRoleEl = dom.getElementsByTagName("patientRole")[0];
       const patEl = patRoleEl ? patRoleEl.getElementsByTagName("patient")[0] : dom.getElementsByTagName("patient")[0];
@@ -3439,29 +3779,50 @@ def _render_dashboard_html(
       const birthEl = patEl ? patEl.getElementsByTagName("birthTime")[0] : null;
       const genderEl = patEl ? patEl.getElementsByTagName("administrativeGenderCode")[0] : null;
       const roleIdEl = patRoleEl ? patRoleEl.getElementsByTagName("id")[0] : null;
+      const rootEl = dom.documentElement;
       const codeEl = dom.getElementsByTagName("code")[0];
       const effEl = dom.getElementsByTagName("effectiveTime")[0];
       const docCode = (codeEl && codeEl.getAttribute("code")) || "C-CDA";
+      const docTitle = (titleEl && titleEl.textContent.trim()) || filename;
+      const docDate = (effEl && effEl.getAttribute("value")) || "Unspecified";
       const secs = dom.getElementsByTagName("section");
+      const rootOk = !!(rootEl && rootEl.localName && rootEl.localName.toLowerCase() === "clinicaldocument");
 
-      const base = JSON.parse(JSON.stringify(getActiveDoc()));
-      base.key = filename;
-      base.filename = filename;
-      base.patient_name = pName;
-      base.dob = (birthEl && birthEl.getAttribute("value")) || "Unspecified";
-      base.gender = (genderEl && (genderEl.getAttribute("displayName") || genderEl.getAttribute("code"))) || "Unspecified";
-      base.mrn = (roleIdEl && roleIdEl.getAttribute("extension")) || "Unspecified";
-      base.doc_title = titleEl ? titleEl.textContent : filename;
-      base.doc_loinc = docCode;
-      base.doc_date = (effEl && effEl.getAttribute("value")) || base.doc_date;
-      base.section_count = secs.length;
-      base.raw_xml = content;
-      base.parsed_data = {{
-        document_meta: {{ title: base.doc_title, document_type: {{ code: docCode }}, effective_time: base.doc_date }},
-        patient: {{ name: {{ full_name: pName }}, birth_time: base.dob, gender: {{ display_name: base.gender }} }},
-        sections: {{ detected_sections: secs.length }}
-      }};
-      window.applyLiveDashboardUpdate(base);
+      const freshDoc = buildEmptyClientDocRecord({{
+        key: filename,
+        filename: filename,
+        patient_name: pName,
+        dob: (birthEl && birthEl.getAttribute("value")) || "Unspecified",
+        gender: (genderEl && (genderEl.getAttribute("displayName") || genderEl.getAttribute("code"))) || "Unspecified",
+        mrn: (roleIdEl && roleIdEl.getAttribute("extension")) || "Unspecified",
+        doc_title: docTitle,
+        doc_loinc: docCode,
+        doc_loinc_name: (codeEl && codeEl.getAttribute("displayName")) || docTitle,
+        doc_date: docDate,
+        conformance: rootOk ? "PASS" : "WARN",
+        warn_count: rootOk ? 0 : 1,
+        section_count: secs.length,
+        validation_records: [{{
+          check: "Client XML Root Element",
+          xpath: "/ClinicalDocument",
+          status: rootOk ? "PASS" : "WARN",
+          detail: rootOk ? "ClinicalDocument root verified in browser" : ("Unexpected root: " + (rootEl ? rootEl.tagName : "none"))
+        }}],
+        provenance_records: [{{
+          role: "Uploaded XML",
+          actor: docTitle,
+          identifier: filename,
+          timestamp: docDate,
+          xpath: "ClinicalDocument"
+        }}],
+        raw_xml: content,
+        parsed_data: {{
+          document_meta: {{ title: docTitle, document_type: {{ code: docCode }}, effective_time: docDate }},
+          patient: {{ name: {{ full_name: pName }}, birth_time: (birthEl && birthEl.getAttribute("value")) || null, gender: {{ display_name: (genderEl && (genderEl.getAttribute("displayName") || genderEl.getAttribute("code"))) || null }} }},
+          sections: {{ detected_sections: secs.length }}
+        }}
+      }});
+      window.applyLiveDashboardUpdate(freshDoc);
     }}
 
     function initSSEIfConfigured() {{
@@ -3587,10 +3948,13 @@ def _render_dashboard_html(
         if (!btn) return;
         btn.addEventListener("click", function () {{
           const el = document.querySelector(preSelector);
-          if (!el || !navigator.clipboard) return;
+          if (!el || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") return;
           const orig = btn.textContent;
           navigator.clipboard.writeText(el.textContent || "").then(function () {{
             btn.textContent = "Copied";
+            setTimeout(function () {{ btn.textContent = orig; }}, 1300);
+          }}).catch(function () {{
+            btn.textContent = "Copy failed";
             setTimeout(function () {{ btn.textContent = orig; }}, 1300);
           }});
         }});
@@ -3604,11 +3968,20 @@ def _render_dashboard_html(
       fileInput.addEventListener("change", function (ev) {{
         const file = ev.target.files && ev.target.files[0];
         if (!file) return;
+        clearUploadErrorBanner();
         const reader = new FileReader();
         reader.onload = function (loadEv) {{
           try {{
             parseUploadedFile(file.name, String(loadEv.target.result || ""));
-          }} catch (err) {{}}
+          }} catch (err) {{
+            showUploadErrorBanner("Failed to load " + file.name + ": " + (err && err.message ? err.message : String(err)));
+          }} finally {{
+            ev.target.value = "";
+          }}
+        }};
+        reader.onerror = function () {{
+          showUploadErrorBanner("Failed to read file " + file.name + ".");
+          ev.target.value = "";
         }};
         reader.readAsText(file);
       }});

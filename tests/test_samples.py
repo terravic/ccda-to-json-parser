@@ -26,6 +26,8 @@ class TestSampleDocuments(unittest.TestCase):
         # 1. Document metadata
         self.assertEqual(data["document_meta"]["title"], "Continuity of Care Document (CCD)")
         self.assertEqual(data["document_meta"]["document_id"]["extension"], "CCD-2023-009182")
+        self.assertIsNotNone(data["document_meta"]["set_id"])
+        self.assertEqual(data["document_meta"]["set_id"]["extension"], "SET-009182")
 
         # 2. Patient demographics
         patient = data["patient"]
@@ -42,6 +44,8 @@ class TestSampleDocuments(unittest.TestCase):
         substances = [a["substance"]["display_name"] for a in allergies if a["substance"]]
         self.assertIn("Penicillin G", substances)
         self.assertIn("Peanut", substances)
+        self.assertEqual(allergies[0]["allergy_type"]["code"], "419199007")
+        self.assertEqual(allergies[0]["allergy_type"]["code_system_name"], "SNOMED CT")
 
         # 4. Medications
         medications = data["sections"]["medications"]["entries"]
@@ -66,8 +70,8 @@ class TestSampleDocuments(unittest.TestCase):
         labs = data["sections"]["results"]
         self.assertTrue(len(labs["results"]) > 0 or len(labs["panels"]) > 0)
         hba1c = [r for r in labs["results"] if "Hemoglobin A1c" in (r.get("test") or {}).get("display_name", "")]
-        if hba1c:
-            self.assertEqual(hba1c[0]["value"]["value"], 6.8)
+        self.assertTrue(hba1c, "Expected Hemoglobin A1c result in sample_1")
+        self.assertEqual(hba1c[0]["value"]["value"], 6.8)
 
         # 8. Immunizations
         imms = data["sections"]["immunizations"]["entries"]
@@ -98,6 +102,14 @@ class TestSampleDocuments(unittest.TestCase):
         self.assertGreaterEqual(len(procs), 1)
         self.assertIn("Appendectomy", procs[0]["procedure"]["display_name"])
 
+        # Discharge diagnoses parsed as structured problems (LOINC 11535-2)
+        self.assertIsNotNone(data["document_meta"]["set_id"])
+        self.assertIn("discharge_diagnoses", data["sections"])
+        ddx = data["sections"]["discharge_diagnoses"]["entries"]
+        self.assertEqual(len(ddx), 4)
+        self.assertEqual(data["summary"]["counts"]["problems"], 4)
+        self.assertTrue(any("appendicitis" in (p.get("problem") or {}).get("display_name", "").lower() for p in ddx))
+
         # Discharge meds
         self.assertIn("discharge_medications", data["sections"])
         dm = data["sections"]["discharge_medications"]["entries"]
@@ -109,7 +121,8 @@ class TestSampleDocuments(unittest.TestCase):
 
         data = parse_ccda_file(sample_path)
 
-        # Patient
+        # Patient & document set_id
+        self.assertIsNotNone(data["document_meta"]["set_id"])
         self.assertEqual(data["patient"]["name"]["first_name"], "Sophia")
         self.assertEqual(data["patient"]["name"]["last_name"], "Rodriguez")
 

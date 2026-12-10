@@ -19,7 +19,10 @@
       "code_system_name": "Confidentiality"
     },
     "language": "en-US",
-    "set_id": null,
+    "set_id": {
+      "root": "2.16.840.1.113883.19.5",
+      "extension": "SET-CONSULT-11029"
+    },
     "version_number": "1",
     "template_ids": [
       "2.16.840.1.113883.10.20.22.1.1:2015-08-01",
@@ -692,15 +695,18 @@
             "code_system_name": "RxNorm"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "419199007",
+            "display_name": "Allergy to substance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2018-05-12"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -734,15 +740,18 @@
             "code_system_name": "RxNorm"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "59037007",
+            "display_name": "Drug intolerance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2020-11-03"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -856,7 +865,8 @@
           "route": {
             "code": "C38288",
             "display_name": "Oral",
-            "code_system": "2.16.840.1.113883.3.26.1.1"
+            "code_system": "2.16.840.1.113883.3.26.1.1",
+            "code_system_name": "NCI Thesaurus"
           },
           "schedule": {
             "period": {
@@ -898,7 +908,8 @@
           "route": {
             "code": "C38288",
             "display_name": "Oral",
-            "code_system": "2.16.840.1.113883.3.26.1.1"
+            "code_system": "2.16.840.1.113883.3.26.1.1",
+            "code_system_name": "NCI Thesaurus"
           },
           "schedule": {
             "period": {
@@ -940,7 +951,8 @@
           "route": {
             "code": "C38288",
             "display_name": "Oral",
-            "code_system": "2.16.840.1.113883.3.26.1.1"
+            "code_system": "2.16.840.1.113883.3.26.1.1",
+            "code_system_name": "NCI Thesaurus"
           },
           "schedule": {
             "period": {
@@ -982,7 +994,8 @@
           "route": {
             "code": "C38288",
             "display_name": "Oral",
-            "code_system": "2.16.840.1.113883.3.26.1.1"
+            "code_system": "2.16.840.1.113883.3.26.1.1",
+            "code_system_name": "NCI Thesaurus"
           },
           "schedule": {
             "period": {
@@ -1024,7 +1037,8 @@
           "route": {
             "code": "C38288",
             "display_name": "Oral",
-            "code_system": "2.16.840.1.113883.3.26.1.1"
+            "code_system": "2.16.840.1.113883.3.26.1.1",
+            "code_system_name": "NCI Thesaurus"
           },
           "schedule": {
             "period": {
@@ -2122,6 +2136,7 @@
             "code_system_name": "CPT-4"
           },
           "date": "2023-11-04T09:30:00-05:00",
+          "discharge_disposition": null,
           "performers": [
             {
               "name": "Dr. Vikram Patel, MD, FACC",
@@ -2148,6 +2163,7 @@
             "code_system_name": "CPT-4"
           },
           "date": "2023-10-20T10:15:00-05:00",
+          "discharge_disposition": null,
           "performers": [
             {
               "name": "Dr. Amanda Clark, MD",
@@ -2218,7 +2234,7 @@
           },
           "date": "2023-10-20",
           "status": "completed",
-          "negation": false,
+          "negated": false,
           "refusal_reason": null,
           "dose": null,
           "route": null,
@@ -2607,15 +2623,18 @@
             "code_system_name": "RxNorm"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "419199007",
+            "display_name": "Allergy to substance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2018-05-12"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -2649,15 +2668,18 @@
             "code_system_name": "RxNorm"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "59037007",
+            "display_name": "Drug intolerance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2020-11-03"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -2771,7 +2793,8 @@
           "route": {
             "code": "C38288",
             "display_name": "Oral",
-            "code_system": "2.16.840.1.113883.3.26.1.1"
+            "code_system": "2.16.840.1.113883.3.26.1.1",
+            "code_system_name": "NCI Thesaurus"
           },
           "schedule": {
             "period": {
@@ -2813,7 +2836,8 @@
           "route": {
             "code": "C38288",
             "display_name": "Oral",
-            "code_system": "2.16.840.1.113883.3.26.1.1"
+            "code_system": "2.16.840.1.113883.3.26.1.1",
+            "code_system_name": "NCI Thesaurus"
           },
           "schedule": {
             "period": {
@@ -2855,7 +2879,8 @@
           "route": {
             "code": "C38288",
             "display_name": "Oral",
-            "code_system": "2.16.840.1.113883.3.26.1.1"
+            "code_system": "2.16.840.1.113883.3.26.1.1",
+            "code_system_name": "NCI Thesaurus"
           },
           "schedule": {
             "period": {
@@ -2897,7 +2922,8 @@
           "route": {
             "code": "C38288",
             "display_name": "Oral",
-            "code_system": "2.16.840.1.113883.3.26.1.1"
+            "code_system": "2.16.840.1.113883.3.26.1.1",
+            "code_system_name": "NCI Thesaurus"
           },
           "schedule": {
             "period": {
@@ -2939,7 +2965,8 @@
           "route": {
             "code": "C38288",
             "display_name": "Oral",
-            "code_system": "2.16.840.1.113883.3.26.1.1"
+            "code_system": "2.16.840.1.113883.3.26.1.1",
+            "code_system_name": "NCI Thesaurus"
           },
           "schedule": {
             "period": {
@@ -4037,6 +4064,7 @@
             "code_system_name": "CPT-4"
           },
           "date": "2023-11-04T09:30:00-05:00",
+          "discharge_disposition": null,
           "performers": [
             {
               "name": "Dr. Vikram Patel, MD, FACC",
@@ -4063,6 +4091,7 @@
             "code_system_name": "CPT-4"
           },
           "date": "2023-10-20T10:15:00-05:00",
+          "discharge_disposition": null,
           "performers": [
             {
               "name": "Dr. Amanda Clark, MD",
@@ -4133,7 +4162,7 @@
           },
           "date": "2023-10-20",
           "status": "completed",
-          "negation": false,
+          "negated": false,
           "refusal_reason": null,
           "dose": null,
           "route": null,

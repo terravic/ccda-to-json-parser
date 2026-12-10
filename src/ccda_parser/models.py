@@ -37,6 +37,7 @@ class ParsedCCDA:
     """Root representation of a parsed C-CDA Document in JSON format."""
     document_meta: Dict[str, Any] = field(default_factory=dict)
     patient: Dict[str, Any] = field(default_factory=dict)
+    summary: Dict[str, Any] = field(default_factory=dict)
     sections: Dict[str, Any] = field(default_factory=dict)
     all_sections: List[Dict[str, Any]] = field(default_factory=list)
 
@@ -45,6 +46,7 @@ class ParsedCCDA:
         return {
             "document_meta": self.document_meta,
             "patient": self.patient,
+            "summary": self.summary,
             "sections": self.sections,
             "all_sections": self.all_sections,
         }

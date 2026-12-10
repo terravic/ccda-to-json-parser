@@ -1,0 +1,939 @@
+"""
+Regression tests covering security, clinical parsing, conformance parity,
+CLI fail-closed behavior, Python 3.8 typing compatibility, and browser JS isolation.
+"""
+
+import ast
+import csv
+import importlib.util
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import xml.etree.ElementTree as ET
+
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(REPO_ROOT, "src")
+SCRIPTS_DIR = os.path.join(REPO_ROOT, "scripts")
+SAMPLES_DIR = os.path.join(REPO_ROOT, "samples")
+
+if SRC_DIR not in sys.path:
+    sys.path.insert(0, SRC_DIR)
+
+from ccda_parser import (
+    CCDAParser,
+    ParsedCCDA,
+    generate_patient_dashboard_html,
+    generate_workspace_dashboard_html,
+    parse_ccda,
+    parse_ccda_file,
+)
+from ccda_parser import cli
+from ccda_parser import visualizer as viz
+from ccda_parser.utils.code_utils import KNOWN_CODE_SYSTEMS, is_number, parse_code, parse_value_element
+from ccda_parser.utils.date_utils import is_valid_iso_date_or_ts, parse_effective_time, parse_hl7_date
+from ccda_parser.utils.narrative_utils import extract_narrative_text, parse_narrative_tables
+from ccda_parser.utils.xml_utils import parse_xml
+
+
+def _load_script_module(name: str, filename: str):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(SCRIPTS_DIR, filename))
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestPython38TypingCompatibility(unittest.TestCase):
+    def test_no_pep585_or_pep604_runtime_annotations(self):
+        builtin_generics = {"tuple", "list", "dict", "set", "frozenset", "type"}
+        py_files = []
+        for root_dir in (SRC_DIR, SCRIPTS_DIR):
+            for dirpath, _, filenames in os.walk(root_dir):
+                for fn in filenames:
+                    if fn.endswith(".py"):
+                        py_files.append(os.path.join(dirpath, fn))
+
+        self.assertTrue(py_files)
+        for path in py_files:
+            with open(path, "r", encoding="utf-8") as f:
+                tree = ast.parse(f.read(), filename=path)
+
+            has_future_annotations = any(
+                isinstance(n, ast.ImportFrom)
+                and n.module == "__future__"
+                and any(alias.name == "annotations" for alias in n.names)
+                for n in tree.body
+            )
+            if has_future_annotations:
+                continue
+
+            for node in ast.walk(tree):
+                annotations = []
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if node.returns is not None:
+                        annotations.append(node.returns)
+                    for arg in node.args.posonlyargs + node.args.args + node.args.kwonlyargs:
+                        if arg.annotation is not None:
+                            annotations.append(arg.annotation)
+                    if node.args.vararg and node.args.vararg.annotation:
+                        annotations.append(node.args.vararg.annotation)
+                    if node.args.kwarg and node.args.kwarg.annotation:
+                        annotations.append(node.args.kwarg.annotation)
+                elif isinstance(node, ast.AnnAssign) and node.annotation is not None:
+                    annotations.append(node.annotation)
+
+                for ann in annotations:
+                    for sub in ast.walk(ann):
+                        if isinstance(sub, ast.Subscript) and isinstance(sub.value, ast.Name):
+                            self.assertNotIn(
+                                sub.value.id,
+                                builtin_generics,
+                                f"PEP 585 annotation {sub.value.id}[...] in {path}:{sub.lineno}",
+                            )
+                        if isinstance(sub, ast.BinOp) and isinstance(sub.op, ast.BitOr):
+                            self.fail(f"PEP 604 '|' union annotation in {path}:{sub.lineno}")
+
+
+class TestXmlIngestionAndStrictMode(unittest.TestCase):
+    def test_bom_string_and_bytes_parsed(self):
+        bom_str = "\ufeff<ClinicalDocument><title>BOM Doc</title></ClinicalDocument>"
+        data = parse_ccda(bom_str)
+        self.assertEqual(data["document_meta"]["title"], "BOM Doc")
+
+        bom_bytes = b"\xef\xbb\xbf<ClinicalDocument><title>BOM Bytes</title></ClinicalDocument>"
+        data_b = parse_ccda(bom_bytes)
+        self.assertEqual(data_b["document_meta"]["title"], "BOM Bytes")
+
+    def test_path_vs_inline_xml_boundary_separation(self):
+        sample_1 = os.path.join(SAMPLES_DIR, "sample_1_continuity_of_care_document.xml")
+
+        # parse_ccda() must NOT open filesystem paths
+        with self.assertRaises(ET.ParseError):
+            parse_ccda(sample_1)
+        with self.assertRaises(ValueError):
+            parse_ccda(Path(sample_1))
+
+        # parse_ccda_file() must accept pathlib.Path and reject inline XML
+        data = parse_ccda_file(Path(sample_1))
+        self.assertEqual(data["patient"]["name"]["first_name"], "Eleanor")
+        with self.assertRaises(OSError):
+            parse_ccda_file("<ClinicalDocument><title>Inline</title></ClinicalDocument>")
+
+    def test_dtd_entity_expansion_rejected(self):
+        xxe_xml = (
+            '<?xml version="1.0"?>'
+            '<!DOCTYPE foo [<!ENTITY lol "expanded">]>'
+            "<ClinicalDocument><title>&lol;</title></ClinicalDocument>"
+        )
+        with self.assertRaises(Exception):
+            parse_xml(xxe_xml, is_file=False)
+
+    def test_strip_namespaces_no_mutation_and_no_attr_clobber(self):
+        raw = '<ns:ClinicalDocument xmlns:ns="urn:hl7-org:v3" xmlns:a="urn:a" type="local" a:type="namespaced"/>'
+        elem = ET.fromstring(raw)
+        orig_tag = elem.tag
+        parsed = parse_xml(elem, strip_ns=True)
+        # Caller element must remain untouched
+        self.assertEqual(elem.tag, orig_tag)
+        self.assertEqual(parsed.tag, "ClinicalDocument")
+        # Existing unprefixed attribute must win over namespaced collision
+        self.assertEqual(parsed.attrib["type"], "local")
+
+    def test_strict_mode_rejects_non_clinical_document_root(self):
+        with self.assertRaises(ValueError):
+            parse_ccda("<note>hello</note>", strict=True)
+
+
+class TestDateUtilsBoundaries(unittest.TestCase):
+    def test_iso_passthrough_and_tz_and_bounds(self):
+        self.assertEqual(parse_hl7_date("2023-05-14"), "2023-05-14")
+        self.assertEqual(parse_hl7_date("2023-05-14T15:30:22+02:00"), "2023-05-14T15:30:22+02:00")
+        self.assertEqual(parse_hl7_date("2023-05"), "2023-05")
+        self.assertEqual(parse_hl7_date("20230514-0500"), "2023-05-14T00:00:00-05:00")
+
+        # Invalid calendar / trailing garbage preserved verbatim, not corrupted to ISO
+        for bad in ("20239999", "20230230", "20230514GARBAGE", "2023051415302299999", "20230514250000"):
+            self.assertEqual(parse_hl7_date(bad), bad)
+
+    def test_is_valid_iso_date_or_ts_bounds(self):
+        self.assertTrue(is_valid_iso_date_or_ts("2023-05-14"))
+        self.assertTrue(is_valid_iso_date_or_ts("2024-02-29"))
+        self.assertTrue(is_valid_iso_date_or_ts("2023-05-14T00:00:00-05:00"))
+        self.assertFalse(is_valid_iso_date_or_ts("2023-99-99"))
+        self.assertFalse(is_valid_iso_date_or_ts("2023-02-30"))
+        self.assertFalse(is_valid_iso_date_or_ts("2023-05-14T25:00:00"))
+        self.assertFalse(is_valid_iso_date_or_ts("INVALID_TS_20239999"))
+
+    def test_effective_time_center_null_flavor(self):
+        el = ET.fromstring('<effectiveTime><center nullFlavor="UNK"/></effectiveTime>')
+        self.assertEqual(parse_effective_time(el), {"center": {"null_flavor": "UNK"}})
+
+
+class TestCodeNarrativeAndModels(unittest.TestCase):
+    def test_null_flavor_oth_preserves_metadata(self):
+        code_el = ET.fromstring(
+            '<code nullFlavor="OTH">'
+            '  <originalText>Local Drug<reference value="#med9"/></originalText>'
+            '  <translation code="123" codeSystem="2.16.840.1.113883.6.88" displayName="Mapped Drug"/>'
+            "</code>"
+        )
+        res = parse_code(code_el)
+        self.assertEqual(res["null_flavor"], "OTH")
+        self.assertEqual(res["reference_id"], "med9")
+        self.assertEqual(res["original_text"], "Local Drug")
+        self.assertEqual(res["translations"][0]["code"], "123")
+
+        val_el = ET.fromstring(
+            '<value nullFlavor="OTH">'
+            '  <originalText><reference value="#val1"/></originalText>'
+            "</value>"
+        )
+        vres = parse_value_element(val_el)
+        self.assertEqual(vres["null_flavor"], "OTH")
+        self.assertEqual(vres["reference_id"], "val1")
+
+    def test_is_number_and_scientific_notation_and_oids(self):
+        self.assertFalse(is_number(True))
+        self.assertFalse(is_number(False))
+        self.assertFalse(is_number("²"))
+        self.assertTrue(is_number(" 500 "))
+        self.assertTrue(is_number("1e5"))
+
+        sci = parse_value_element(ET.fromstring('<value value="1e5"/>'))
+        self.assertEqual(sci, {"type": "NUM", "value": 100000.0})
+        self.assertEqual(KNOWN_CODE_SYSTEMS["2.16.840.1.113883.6.8"], "UCUM")
+        self.assertEqual(KNOWN_CODE_SYSTEMS["2.16.840.1.113883.3.26.1.1"], "NCI Thesaurus")
+
+    def test_narrative_mixed_text_and_tbody_th_row_headers(self):
+        mixed = ET.fromstring('<text>Intro <content ID="c1">key finding</content> outro</text>')
+        self.assertEqual(extract_narrative_text(mixed), "Intro key finding outro")
+
+        mixed_block = ET.fromstring("<text>Lead text<paragraph>Para body</paragraph>Tail text</text>")
+        txt = extract_narrative_text(mixed_block)
+        self.assertIn("Lead text", txt)
+        self.assertIn("Para body", txt)
+        self.assertIn("Tail text", txt)
+
+        tbl_el = ET.fromstring(
+            "<text><table>"
+            "<thead><tr><th>Metric</th><th>Value</th></tr></thead>"
+            "<tbody><tr><th>BP</th><td>120/80</td></tr></tbody>"
+            "</table></text>"
+        )
+        tables = parse_narrative_tables(tbl_el)
+        self.assertEqual(tables[0]["headers"], ["Metric", "Value"])
+        self.assertEqual(tables[0]["rows"], [{"Metric": "BP", "Value": "120/80"}])
+
+    def test_parsed_ccda_model_includes_summary(self):
+        model = ParsedCCDA(
+            document_meta={"title": "Doc"},
+            patient={"name": {"full_name": "Jane"}},
+            summary={"patient_name": "Jane", "counts": {"allergies": 0}},
+            sections={},
+            all_sections=[],
+        )
+        d = model.to_dict()
+        self.assertIn("summary", d)
+        self.assertEqual(json.loads(model.to_json())["summary"]["patient_name"], "Jane")
+
+
+class TestClinicalExtractorFixes(unittest.TestCase):
+    def test_allergies_type_csm_oid_and_criticality(self):
+        xml = """<ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <setId root="2.16.840.1.113883.19.5" extension="SET-1"/>
+          <recordTarget><patientRole><patient>
+            <name><given>Test</given><family>Patient</family></name>
+            <languageCommunication><languageCode code="en"/><preferenceInd value="TRUE"/></languageCommunication>
+          </patient></patientRole></recordTarget>
+          <component><structuredBody><component><section>
+            <code code="48765-2" codeSystem="2.16.840.1.113883.6.1"/>
+            <title>Allergies</title>
+            <entry><act><statusCode code="active"/>
+              <entryRelationship typeCode="SUBJ"><observation>
+                <code code="ASSERTION" codeSystem="2.16.840.1.113883.5.4"/>
+                <value xsi:type="CD" code="419199007" codeSystem="2.16.840.1.113883.6.96" displayName="Allergy to substance"/>
+                <participant typeCode="CSM"><participantRole><playingEntity>
+                  <code code="70618" codeSystem="2.16.840.1.113883.6.88" displayName="Penicillin G"/>
+                </playingEntity></participantRole></participant>
+                <participant typeCode="AUT"><participantRole><playingEntity>
+                  <name>Dr. Trailing Author</name>
+                </playingEntity></participantRole></participant>
+                <!-- Template .4.80 must NOT collide with Severity .4.8 -->
+                <entryRelationship typeCode="SUBJ"><observation>
+                  <templateId root="2.16.840.1.113883.10.20.22.4.80"/>
+                  <code code="29308-4"/>
+                  <value xsi:type="CD" code="999" displayName="Encounter Dx Colliding OID"/>
+                </observation></entryRelationship>
+                <!-- Template .4.90 must NOT collide with Reaction .4.9 -->
+                <entryRelationship typeCode="SUBJ"><observation>
+                  <templateId root="2.16.840.1.113883.10.20.22.4.90"/>
+                  <code code="OTHER"/>
+                  <value xsi:type="CD" code="888" displayName="Non-reaction Colliding OID"/>
+                </observation></entryRelationship>
+                <!-- Criticality .4.145 -->
+                <entryRelationship typeCode="SUBJ"><observation>
+                  <templateId root="2.16.840.1.113883.10.20.22.4.145"/>
+                  <code code="82606-5" codeSystem="2.16.840.1.113883.6.1" displayName="Criticality"/>
+                  <value xsi:type="CD" code="CRITH" displayName="High Criticality"/>
+                </observation></entryRelationship>
+              </observation></entryRelationship>
+            </act></entry>
+          </section></component></structuredBody></component>
+        </ClinicalDocument>"""
+        data = parse_ccda(xml)
+        self.assertEqual(data["document_meta"]["set_id"], {"root": "2.16.840.1.113883.19.5", "extension": "SET-1"})
+        self.assertTrue(data["patient"]["languages"][0]["preferred"])
+        entry = data["sections"]["allergies"]["entries"][0]
+        self.assertEqual(entry["substance"]["display_name"], "Penicillin G")
+        self.assertEqual(entry["allergy_type"]["code"], "419199007")
+        self.assertIsNone(entry["severity"])
+        self.assertEqual(entry["reactions"], [])
+        self.assertEqual(entry["criticality"]["code"], "CRITH")
+
+    def test_medications_immunizations_encounters_procedures_social_and_problems(self):
+        xml = """<ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <component><structuredBody>
+            <component><section>
+              <code code="29549-3" codeSystem="2.16.840.1.113883.6.1"/>
+              <title>Medications Administered</title>
+              <entry><substanceAdministration>
+                <statusCode code="completed"/>
+                <effectiveTime value="20230514120000"/>
+                <effectiveTime xsi:type="IVL_TS"><low value="20230514"/></effectiveTime>
+                <effectiveTime xsi:type="pivl_ts"><period value="12" unit="h"/></effectiveTime>
+                <doseQuantity value="2"/>
+                <rateQuantity value="²"/>
+                <consumable><manufacturedProduct><manufacturedMaterial>
+                  <code code="860975" codeSystem="2.16.840.1.113883.6.88" displayName="Metformin"/>
+                </manufacturedMaterial></manufacturedProduct></consumable>
+                <performer><assignedEntity><assignedPerson>
+                  <name><prefix>Dr.</prefix><given>Robert</given><family>Sterling</family><suffix>MD</suffix></name>
+                </assignedPerson></assignedEntity></performer>
+                <entryRelationship typeCode="RSON"><observation>
+                  <templateId root="2.16.840.1.113883.10.20.22.4.19"/>
+                  <value xsi:type="CD" code="44054006" displayName="Diabetes"/>
+                </observation></entryRelationship>
+                <entryRelationship typeCode="COMP"><observation>
+                  <templateId root="2.16.840.1.113883.10.20.22.4.99"/>
+                  <value xsi:type="CD" code="000" displayName="Unrelated Observation"/>
+                </observation></entryRelationship>
+              </substanceAdministration></entry>
+            </section></component>
+            <component><section>
+              <code code="11369-6" codeSystem="2.16.840.1.113883.6.1"/>
+              <title>Immunizations</title>
+              <entry><substanceAdministration negationInd="TRUE">
+                <statusCode code="completed"/>
+                <doseQuantity value="0.5"/>
+                <consumable><manufacturedProduct><manufacturedMaterial>
+                  <code code="140" codeSystem="2.16.840.1.113883.12.292" displayName="Influenza"/>
+                </manufacturedMaterial></manufacturedProduct></consumable>
+                <performer><assignedEntity><assignedPerson>
+                  <name><prefix>Dr.</prefix><given>Robert</given><family>Sterling</family><suffix>MD</suffix></name>
+                </assignedPerson></assignedEntity></performer>
+                <entryRelationship typeCode="RSON"><observation>
+                  <templateId root="2.16.840.1.113883.10.20.22.4.53"/>
+                  <code code="PATOBJ" codeSystem="2.16.840.1.113883.5.8" displayName="Patient Objection"/>
+                </observation></entryRelationship>
+              </substanceAdministration></entry>
+            </section></component>
+            <component><section>
+              <code code="46240-8" codeSystem="2.16.840.1.113883.6.1"/>
+              <title>Encounters</title>
+              <entry><encounter>
+                <code code="99213" codeSystem="2.16.840.1.113883.6.12" displayName="Office Visit"/>
+                <dischargeDispositionCode code="01" displayName="Home"/>
+                <performer><assignedEntity><assignedPerson>
+                  <name><prefix>Dr.</prefix><given>Robert</given><family>Sterling</family><suffix>MD</suffix></name>
+                </assignedPerson></assignedEntity></performer>
+                <entryRelationship typeCode="SUBJ"><act>
+                  <templateId root="2.16.840.1.113883.10.20.22.4.80"/>
+                  <code code="29308-4" codeSystem="2.16.840.1.113883.6.1" displayName="Diagnosis"/>
+                  <entryRelationship typeCode="SUBJ"><observation>
+                    <templateId root="2.16.840.1.113883.10.20.22.4.4"/>
+                    <code code="282291009" displayName="Diagnosis"/>
+                    <value xsi:type="CD" code="44054006" displayName="Type 2 Diabetes"/>
+                  </observation></entryRelationship>
+                </act></entryRelationship>
+              </encounter></entry>
+            </section></component>
+            <component><section>
+              <code code="47519-4" codeSystem="2.16.840.1.113883.6.1"/>
+              <title>Procedures</title>
+              <entry><procedure>
+                <code code="44970" codeSystem="2.16.840.1.113883.6.12" displayName="Appendectomy"/>
+                <performer><assignedEntity><assignedPerson>
+                  <name><prefix>Dr.</prefix><given>Robert</given><family>Sterling</family><suffix>MD</suffix></name>
+                </assignedPerson></assignedEntity></performer>
+              </procedure></entry>
+            </section></component>
+            <component><section>
+              <code code="29762-2" codeSystem="2.16.840.1.113883.6.1"/>
+              <title>Social History</title>
+              <entry><observation>
+                <templateId root="2.16.840.1.113883.10.20.22.4.78"/>
+                <code code="72166-2" displayName="Tobacco smoking status"/>
+                <value xsi:type="CD" code="266919005" displayName="Never smoker"/>
+              </observation></entry>
+              <entry><observation>
+                <code code="ASSERTION" codeSystem="2.16.840.1.113883.5.4"/>
+                <value xsi:type="CD" code="228273003" displayName="Alcohol intake"/>
+              </observation></entry>
+            </section></component>
+            <component><section>
+              <code code="11450-4" codeSystem="2.16.840.1.113883.6.1"/>
+              <title>Problems</title>
+              <entry><observation>
+                <statusCode code="active"/>
+                <value xsi:type="CD" code="59621000" displayName="Hypertension"/>
+                <entryRelationship typeCode="REFR"><observation>
+                  <templateId root="2.16.840.1.113883.10.20.22.4.60"/>
+                  <code code="OTHER"/>
+                  <value xsi:type="CD" code="RESOLVED_WRONG" displayName="Wrong Status OID"/>
+                </observation></entryRelationship>
+              </observation></entry>
+            </section></component>
+          </structuredBody></component>
+        </ClinicalDocument>"""
+        data = parse_ccda(xml)
+
+        # medications_administered included in summary
+        self.assertEqual(data["summary"]["counts"]["medications"], 1)
+        med = data["sections"]["medications_administered"]["entries"][0]
+        self.assertEqual(med["dose"]["formatted"], "2")
+        self.assertEqual(med["rate"]["value"], "²")
+        self.assertIsNotNone(med["schedule"])
+        self.assertEqual(med["effective_times"], ["2023-05-14T12:00:00"])
+        self.assertEqual(med["indication"]["display_name"], "Diabetes")
+        self.assertEqual(med["performer"]["name"], "Dr. Robert Sterling MD")
+
+        # immunizations
+        imm = data["sections"]["immunizations"]["entries"][0]
+        self.assertTrue(imm["negated"])
+        self.assertEqual(imm["dose"]["formatted"], "0.5")
+        self.assertEqual(imm["refusal_reason"]["code"], "PATOBJ")
+        self.assertEqual(imm["performer"]["name"], "Dr. Robert Sterling MD")
+
+        # encounters
+        enc = data["sections"]["encounters"]["entries"][0]
+        self.assertEqual(enc["discharge_disposition"]["code"], "01")
+        self.assertEqual(enc["performers"][0]["name"], "Dr. Robert Sterling MD")
+        self.assertEqual(enc["diagnoses"][0]["value"]["display_name"], "Type 2 Diabetes")
+
+        # procedures
+        proc = data["sections"]["procedures"]["entries"][0]
+        self.assertEqual(proc["performers"][0]["name"], "Dr. Robert Sterling MD")
+
+        # social history smoking_status not overwritten by unrelated ASSERTION
+        self.assertEqual(data["sections"]["social_history"]["smoking_status"]["status"]["display_name"], "Never smoker")
+
+        # problems .4.60 did not collide with Problem Status .4.6
+        self.assertEqual(data["sections"]["problems"]["entries"][0]["status"], "active")
+
+    def test_nested_subsections_and_per_section_ref_scoping_and_api_kwargs(self):
+        xml = """<ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <component><structuredBody>
+            <component><section>
+              <code code="11450-4"/>
+              <title>Problems</title>
+              <text><paragraph ID="ref1">First Section Ref</paragraph></text>
+              <entry><observation><value xsi:type="CD" nullFlavor="OTH"><originalText><reference value="#ref1"/></originalText></value></observation></entry>
+              <component><section>
+                <code code="48765-2"/>
+                <title>Nested Allergies</title>
+                <text><paragraph ID="ref1">Second Section Ref</paragraph></text>
+                <entry><observation>
+                  <participant typeCode="CSM"><participantRole><playingEntity>
+                    <code nullFlavor="OTH"><originalText><reference value="#ref1"/></originalText></code>
+                  </playingEntity></participantRole></participant>
+                </observation></entry>
+              </section></component>
+            </section></component>
+          </structuredBody></component>
+        </ClinicalDocument>"""
+        data = parse_ccda(xml)
+        self.assertEqual(data["sections"]["problems"]["entries"][0]["problem"]["display_name"], "First Section Ref")
+        self.assertEqual(data["sections"]["allergies"]["entries"][0]["substance"]["display_name"], "Second Section Ref")
+
+        filtered = parse_ccda(
+            xml,
+            include_narrative=False,
+            include_raw_tables=False,
+            include_all_sections_list=False,
+            sections_filter=["allergies"],
+        )
+        self.assertNotIn("all_sections", filtered)
+        self.assertEqual(list(filtered["sections"].keys()), ["allergies"])
+        self.assertNotIn("narrative", filtered["sections"]["allergies"])
+        self.assertNotIn("tables", filtered["sections"]["allergies"])
+        self.assertEqual(filtered["summary"]["counts"]["problems"], 0)
+        self.assertEqual(filtered["summary"]["counts"]["allergies"], 1)
+
+
+class TestDuplicateSectionsAndVisualizer(unittest.TestCase):
+    def test_duplicate_canonical_sections_csv_and_visualizer(self):
+        xml = """<ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <title>Dup Sections</title>
+          <effectiveTime value="20230514"/>
+          <componentOf><encompassingEncounter>
+            <code code="IMP" displayName="Inpatient"/>
+            <effectiveTime value="20230514"/>
+          </encompassingEncounter></componentOf>
+          <component><structuredBody>
+            <component><section>
+              <code code="11450-4"/>
+              <title>Problems 1</title>
+              <entry><observation><value xsi:type="CD" code="44054006" displayName="Diabetes"/></observation></entry>
+            </section></component>
+            <component><section>
+              <code code="11450-4"/>
+              <title>Problems 2</title>
+              <entry><observation><value xsi:type="CD" code="59621000" displayName="Hypertension"/></observation></entry>
+            </section></component>
+            <component><section>
+              <code code="30954-2"/>
+              <title>Results</title>
+              <entry><observation>
+                <code code="94500-6" displayName="SARS-CoV-2 PCR"/>
+                <value xsi:type="BL" value="true"/>
+              </observation></entry>
+              <entry><observation>
+                <code code="5778-6" displayName="Urine Color"/>
+                <value xsi:type="ST">Yellow</value>
+              </observation></entry>
+            </section></component>
+          </structuredBody></component>
+        </ClinicalDocument>"""
+        data = parse_ccda(xml)
+        self.assertIsInstance(data["sections"]["problems"], list)
+        self.assertEqual(data["summary"]["counts"]["problems"], 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            cli.export_to_csv(data, td)
+            with open(os.path.join(td, "problems.csv"), "r", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual(len(rows), 2)
+
+        rec = viz.build_document_record(data, xml, "dup.xml")
+        self.assertEqual(rec["counts"]["problems"], 2)
+        # Point encompassingEncounter.effective_time string works cleanly
+        enc_prov = [p for p in rec["provenance_records"] if p["role"] == "Encompassing Encounter"]
+        self.assertEqual(enc_prov[0]["timestamp"], "2023-05-14")
+        # Boolean lab must NOT be plotted as numeric biomarker
+        self.assertEqual(rec["quantitative_metrics"], [])
+        # Qualitative / boolean labs must NOT render as "None"
+        obs_vals = {r["name"]: r["value"] for r in rec["clinical_tables"]["observations"]}
+        self.assertEqual(obs_vals["SARS-CoV-2 PCR"], "True")
+        self.assertEqual(obs_vals["Urine Color"], "Yellow")
+
+    def test_patient_dashboard_isolation_title_and_script_escaping(self):
+        data = {
+            "document_meta": {
+                "title": "Isolated Doc",
+                "effective_time": "2023-05-14",
+                "template_ids": ["2.16.840.1.113883.10.20.22.1.15"],  # Care Plan, NOT .1.1
+            },
+            "patient": {"name": {"full_name": "Bob <!-- <script> --> \u2028\u2029"}},
+            "sections": {},
+        }
+        with mock.patch.dict(os.environ, {"GTK_THEME": "Adwaita:light"}, clear=True):
+            html_out = generate_patient_dashboard_html(data, title="Custom Report Title")
+
+        self.assertIn("<title>Custom Report Title</title>", html_out)
+        # Must NOT embed Eleanor Vance / sample_1 when raw_input omitted
+        self.assertNotIn("Eleanor Vance", html_out)
+        self.assertNotIn("sample_1_continuity_of_care_document.xml", html_out)
+        # Script bundle must escape <!--, -->, U+2028, U+2029
+        m = re.search(r'<script id="ccda-data-bundle"[^>]*>(.*?)</script>', html_out, re.S)
+        self.assertIsNotNone(m)
+        bundle_raw = m.group(1)
+        self.assertNotIn("<!--", bundle_raw)
+        self.assertNotIn("-->", bundle_raw)
+        self.assertNotIn("\u2028", bundle_raw)
+        self.assertNotIn("\u2029", bundle_raw)
+        bundle = json.loads(bundle_raw)
+        self.assertEqual(len(bundle["documents"]), 1)
+        # OID .1.15 must NOT satisfy US Realm Header .1.1
+        us_realm = bundle["documents"][0]["validation_records"][0]
+        self.assertEqual(us_realm["status"], "WARN")
+
+    def test_detect_host_system_theme_env_isolation(self):
+        viz._GSETTINGS_THEME_CACHE.clear()
+        with mock.patch.dict(os.environ, {"GTK_THEME": "Adwaita:light"}, clear=True), mock.patch.object(
+            viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called")
+        ):
+            self.assertEqual(viz.detect_host_system_theme(), "light")
+
+        with mock.patch.dict(os.environ, {"COLORFGBG": "0;15"}, clear=True), mock.patch.object(
+            viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called")
+        ):
+            self.assertEqual(viz.detect_host_system_theme(), "light")
+
+        with mock.patch.dict(os.environ, {"COLORFGBG": "15;0"}, clear=True), mock.patch.object(
+            viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called")
+        ):
+            self.assertEqual(viz.detect_host_system_theme(), "dark")
+
+        with tempfile.TemporaryDirectory() as td:
+            with open(os.path.join(td, "kdeglobals"), "w", encoding="utf-8") as kf:
+                kf.write("[General]\nColorScheme=BreezeDark\n")
+            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": td}, clear=True), mock.patch.object(
+                viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called")
+            ):
+                self.assertEqual(viz.detect_host_system_theme(), "dark")
+
+        # Headless Linux (no DISPLAY/WAYLAND_DISPLAY/DBUS) must not spawn gsettings
+        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+            viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called headless")
+        ):
+            self.assertEqual(viz.detect_host_system_theme(), "light")
+
+
+@unittest.skipUnless(shutil.which("node"), "Node.js required for browser JS regression checks")
+class TestDashboardBrowserJS(unittest.TestCase):
+    def test_client_upload_isolation_highlight_and_svg_xss(self):
+        with mock.patch.dict(os.environ, {"GTK_THEME": "Adwaita:light"}, clear=True):
+            html_out = generate_workspace_dashboard_html(REPO_ROOT)
+
+        m_bundle = re.search(r'<script id="ccda-data-bundle"[^>]*>(.*?)</script>', html_out, re.S)
+        scripts = re.findall(r"<script>(.*?)</script>", html_out, re.S)
+        self.assertIsNotNone(m_bundle)
+        self.assertTrue(scripts)
+
+        bundle_json = m_bundle.group(1)
+        engine_js = scripts[-1]
+
+        # Run real dashboard JS inside a lightweight DOM harness in Node.js
+        node_harness = r"""
+const fs = require("fs");
+const vm = require("vm");
+const bundleText = fs.readFileSync(process.argv[2], "utf8");
+const engineCode = fs.readFileSync(process.argv[3], "utf8");
+
+const elements = {};
+function makeEl(id) {
+  const classes = new Set();
+  const listeners = {};
+  const el = {
+    id: id || "",
+    textContent: "",
+    innerHTML: "",
+    value: "",
+    style: {},
+    attrs: {},
+    classList: {
+      add: (c) => classes.add(c),
+      remove: (c) => classes.delete(c),
+      contains: (c) => classes.has(c),
+      toggle: (c, force) => { if (force === undefined) { classes.has(c) ? classes.delete(c) : classes.add(c); } else if (force) classes.add(c); else classes.delete(c); }
+    },
+    setAttribute: (k, v) => { el.attrs[k] = String(v); },
+    getAttribute: (k) => el.attrs[k] || null,
+    removeAttribute: (k) => { delete el.attrs[k]; },
+    addEventListener: (ev, fn) => { (listeners[ev] = listeners[ev] || []).push(fn); },
+    dispatch: (ev, obj) => { (listeners[ev] || []).forEach(fn => fn(obj)); },
+    querySelector: () => makeEl(),
+    querySelectorAll: () => [],
+    getBoundingClientRect: () => ({ left: 0, right: 680, top: 0, bottom: 310, width: 680, height: 310 }),
+    click: () => {}
+  };
+  return el;
+}
+function getEl(id) {
+  if (!elements[id]) elements[id] = makeEl(id);
+  return elements[id];
+}
+getEl("ccda-data-bundle").textContent = bundleText;
+const xmlCodeEl = makeEl("xml-code");
+const jsonCodeEl = makeEl("json-code");
+
+const docListeners = {};
+const sandbox = {
+  console,
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  requestAnimationFrame: () => 0,
+  URLSearchParams,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: () => Promise.reject(new Error("denied")) } },
+  window: {
+    location: { protocol: "file:", search: "" },
+    addEventListener: () => {},
+    matchMedia: () => ({ matches: false, media: "(prefers-color-scheme: dark)", addEventListener: () => {} })
+  },
+  document: {
+    documentElement: makeEl("html"),
+    getElementById: getEl,
+    querySelector: (sel) => {
+      if (sel === "#xml-code-pre code") return xmlCodeEl;
+      if (sel === "#json-code-pre code") return jsonCodeEl;
+      return makeEl(sel);
+    },
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { (docListeners[ev] = docListeners[ev] || []).push(fn); }
+  },
+  DOMParser: class {
+    parseFromString(str) {
+      const malformed = str.includes("<broken");
+      return {
+        documentElement: { localName: malformed ? "parsererror" : "ClinicalDocument", tagName: malformed ? "parsererror" : "ClinicalDocument" },
+        getElementsByTagName: (tag) => {
+          if (tag === "parsererror") return malformed ? [{}] : [];
+          if (tag === "title") return [{ textContent: "Patient B XML Title" }];
+          if (tag === "given") return [{ textContent: "Alice" }];
+          if (tag === "family") return [{ textContent: "Beta" }];
+          if (tag === "name") return [{
+            textContent: "Alice Beta",
+            getElementsByTagName: (t) => t === "given" ? [{ textContent: "Alice" }] : (t === "family" ? [{ textContent: "Beta" }] : [])
+          }];
+          if (tag === "patient" || tag === "patientRole") {
+            return [{
+              getElementsByTagName: (t) => {
+                if (t === "patient") return [{ getElementsByTagName: (x) => x === "name" ? [{ textContent: "Alice Beta", getElementsByTagName: () => [] }] : [] }];
+                if (t === "name") return [{ textContent: "Alice Beta", getElementsByTagName: () => [] }];
+                if (t === "birthTime") return [{ getAttribute: () => "19900101" }];
+                if (t === "administrativeGenderCode") return [{ getAttribute: (a) => a === "displayName" ? "Female" : "F" }];
+                if (t === "id") return [{ getAttribute: () => "MRN-BETA" }];
+                return [];
+              }
+            }];
+          }
+          if (tag === "code") return [{ getAttribute: (a) => a === "code" ? "34133-9" : "CCD" }];
+          if (tag === "effectiveTime") return [];
+          if (tag === "section") return [];
+          return [];
+        },
+        getElementsByTagNameNS: (_ns, tag) => (tag === "parsererror" && malformed) ? [{}] : []
+      };
+    }
+  },
+  FileReader: class {
+    readAsText(file) {
+      this.onload({ target: { result: file._content } });
+    }
+  }
+};
+sandbox.window.document = sandbox.document;
+vm.createContext(sandbox);
+// Expose internal parseUploadedFile & highlightRawText only via test hooks
+const instrumented = engineCode.replace(
+  'document.addEventListener("DOMContentLoaded"',
+  'window.__TEST__ = { parseUploadedFile, highlightRawText, getActiveDoc }; document.addEventListener("DOMContentLoaded"'
+);
+vm.runInContext(instrumented, sandbox);
+(docListeners["DOMContentLoaded"] || []).forEach(fn => fn());
+
+const initialDoc = sandbox.window.__TEST__.getActiveDoc();
+if (initialDoc.clinical_tables.medications.length === 0) {
+  throw new Error("Expected initial sample_1 doc to have medications");
+}
+
+// 1. Upload Patient B JSON -> must NOT inherit Patient A medications/allergies/validation/charts
+sandbox.window.__TEST__.parseUploadedFile("patient_b.json", JSON.stringify({
+  document_meta: { title: "Patient B Summary" },
+  patient: { name: { full_name: "Patient B" }, birth_time: "1991-02-02" },
+  sections: {}
+}));
+const docB = sandbox.window.__TEST__.getActiveDoc();
+if (docB.patient_name !== "Patient B") throw new Error("Wrong patient_name");
+if (docB.clinical_tables.medications.length !== 0) throw new Error("Cross-patient medication leak in JSON upload");
+if (docB.clinical_tables.allergies.length !== 0) throw new Error("Cross-patient allergy leak in JSON upload");
+if (docB.quantitative_metrics.length !== 0) throw new Error("Cross-patient chart leak in JSON upload");
+if (docB.validation_records.length !== 0) throw new Error("Cross-patient validation leak in JSON upload");
+
+// 2. Upload Patient C XML -> must NOT inherit Patient A data or doc_date
+sandbox.window.__TEST__.parseUploadedFile("patient_c.xml", "<ClinicalDocument><title>Patient B XML Title</title></ClinicalDocument>");
+const docC = sandbox.window.__TEST__.getActiveDoc();
+if (docC.clinical_tables.medications.length !== 0) throw new Error("Cross-patient medication leak in XML upload");
+if (docC.doc_date !== "Unspecified") throw new Error("Doc date leaked: " + docC.doc_date);
+
+// 3. Malformed XML & non-object JSON via fileInput must show upload error banner instead of silent swallow
+const fileInput = getEl("local-file-input");
+fileInput.dispatch("change", { target: { files: [{ name: "bad.xml", _content: "<broken" }], value: "bad.xml" } });
+const banner = getEl("upload-error-banner");
+if (banner.classList.contains("hidden") || !banner.textContent.includes("Malformed XML")) {
+  throw new Error("Expected visible error banner for malformed XML, got: " + banner.textContent);
+}
+fileInput.dispatch("change", { target: { files: [{ name: "bad.json", _content: "[]" }], value: "bad.json" } });
+if (banner.classList.contains("hidden") || !banner.textContent.includes("C-CDA object")) {
+  throw new Error("Expected visible error banner for array JSON, got: " + banner.textContent);
+}
+
+// 4. highlightRawText must NOT corrupt HTML entities on query="lt" or "amp"
+const hl = sandbox.window.__TEST__.highlightRawText("<ClinicalDocument>salt &amp; lt</ClinicalDocument>", "lt");
+if (hl.includes("&<mark") || !hl.startsWith("&lt;ClinicalDocument&gt;sa<mark class=\"search-hit\">lt</mark>")) {
+  throw new Error("Entity corruption in highlightRawText: " + hl);
+}
+
+// 5. renderRelationshipNodeMap SVG XSS sanitization via applyLiveDashboardUpdate
+sandbox.window.applyLiveDashboardUpdate({
+  key: "xss_doc",
+  filename: "xss.xml",
+  patient_name: "XSS Test",
+  doc_title: "XSS",
+  doc_loinc: "34133-9",
+  doc_loinc_name: "CCD",
+  conformance: "PASS",
+  warn_count: 0,
+  crit_count: 0,
+  null_flavor_count: 0,
+  section_count: 0,
+  total_resolved_codes: 0,
+  counts: { allergies: 0, medications: 0, problems: 0, vitals: 0, labs: 0, procedures: 0, immunizations: 0, encounters: 0 },
+  code_systems: [],
+  heatmap: { rows: [], cols: [], cells: [] },
+  validation_records: [],
+  provenance_records: [],
+  quantitative_metrics: [],
+  active_molecules: ["ccda_schema_topology"],
+  clinical_tables: { medications: [], allergies: [], problems: [], observations: [], activities: [] },
+  relationship_graph: {
+    nodes: [{ id: "n1", label: "<img src=x onerror=alert(1)>", sublabel: "sub", ring: 0, x: "0\" onload=\"alert(1)", y: 0, color: "\" onload=\"alert(1)", detail: "ok" }],
+    edges: [{ source: "n1", target: "n1", color: "\" onclick=\"alert(1)", kind: "X" }]
+  }
+});
+const svgHtml = getEl("relationship-map-svg").innerHTML;
+if (svgHtml.includes("onload=") || svgHtml.includes("onclick=") || svgHtml.includes("<img")) {
+  throw new Error("SVG XSS vector escaped sanitization: " + svgHtml);
+}
+console.log("NODE_JS_TESTS_OK");
+"""
+        with tempfile.TemporaryDirectory() as td:
+            bpath = os.path.join(td, "bundle.json")
+            epath = os.path.join(td, "engine.js")
+            hpath = os.path.join(td, "harness.js")
+            with open(bpath, "w", encoding="utf-8") as f:
+                f.write(bundle_json)
+            with open(epath, "w", encoding="utf-8") as f:
+                f.write(engine_js)
+            with open(hpath, "w", encoding="utf-8") as f:
+                f.write(node_harness)
+
+            proc = subprocess.run(["node", hpath, bpath, epath], capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, f"Node JS test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
+            self.assertIn("NODE_JS_TESTS_OK", proc.stdout)
+
+
+class TestCLIAndScripts(unittest.TestCase):
+    def test_cli_fail_closed_sections_and_sync_and_csv_stdout(self):
+        sample_1 = os.path.join(SAMPLES_DIR, "sample_1_continuity_of_care_document.xml")
+        sample_2 = os.path.join(SAMPLES_DIR, "sample_2_discharge_summary.xml")
+
+        # Empty/whitespace --sections fails closed
+        self.assertEqual(cli.main([sample_1, "--sections", " , "]), 1)
+        # Unknown --sections fails closed
+        self.assertEqual(cli.main([sample_1, "--sections", "nonexistent_foo"]), 1)
+
+        with tempfile.TemporaryDirectory() as td:
+            out_json = os.path.join(td, "filtered.json")
+            rc = cli.main([sample_1, "--sections", "allergies", "--no-narrative", "--no-tables", "-o", out_json])
+            self.assertEqual(rc, 0)
+            with open(out_json, "r", encoding="utf-8") as f:
+                filtered = json.load(f)
+            self.assertEqual(list(filtered["sections"].keys()), ["allergies"])
+            self.assertEqual([s["section_type"] for s in filtered["all_sections"]], ["allergies"])
+            self.assertEqual(filtered["summary"]["available_sections"], ["allergies"])
+            self.assertEqual(filtered["summary"]["counts"]["medications"], 0)
+            self.assertNotIn("narrative", filtered["sections"]["allergies"])
+            self.assertNotIn("tables", filtered["sections"]["allergies"])
+
+            # --csv-export must NOT dump raw JSON to stdout, and must populate Severity & sample_2 meds/problems
+            csv_dir = os.path.join(td, "csv_out")
+            buf = io.StringIO()
+            with mock.patch("sys.stdout", buf):
+                rc_csv = cli.main([sample_2, "--csv-export", csv_dir])
+            self.assertEqual(rc_csv, 0)
+            self.assertNotIn('"document_meta"', buf.getvalue())
+            self.assertTrue(os.path.isfile(os.path.join(csv_dir, "medications.csv")))
+            self.assertTrue(os.path.isfile(os.path.join(csv_dir, "problems.csv")))
+            with open(os.path.join(csv_dir, "allergies.csv"), "r", encoding="utf-8") as f:
+                allergy_rows = list(csv.DictReader(f))
+            self.assertTrue(any(r["Severity"] for r in allergy_rows))
+
+    def test_cli_batch_exit_code_and_html_report_target(self):
+        with tempfile.TemporaryDirectory() as td:
+            in_dir = os.path.join(td, "in")
+            out_dir = os.path.join(td, "out")
+            os.makedirs(in_dir)
+            with open(os.path.join(in_dir, "broken.xml"), "w", encoding="utf-8") as f:
+                f.write("<ClinicalDocument><unclosed>")
+
+            # 100% failure in batch mode must exit non-zero
+            rc = cli.main([in_dir, "-o", out_dir])
+            self.assertEqual(rc, 1)
+
+            # Single valid file in batch dir honors explicit --html-report path
+            os.remove(os.path.join(in_dir, "broken.xml"))
+            shutil.copy(os.path.join(SAMPLES_DIR, "sample_1_continuity_of_care_document.xml"), os.path.join(in_dir, "s1.xml"))
+            custom_html = os.path.join(td, "custom_reports", "report.html")
+            with mock.patch.dict(os.environ, {"GTK_THEME": "Adwaita:light"}, clear=True):
+                rc_ok = cli.main([in_dir, "-o", out_dir, "--html-report", custom_html])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(os.path.isfile(custom_html))
+
+    def test_validate_ccda_parity_and_exact_oid(self):
+        validate_mod = _load_script_module("validate_ccda", "validate_ccda.py")
+        for fn in (
+            "sample_1_continuity_of_care_document.xml",
+            "sample_2_discharge_summary.xml",
+            "sample_3_cardiology_referral_note.xml",
+        ):
+            res = validate_mod.validate_ccda_file(os.path.join(SAMPLES_DIR, fn))
+            self.assertTrue(res["valid"], f"Expected {fn} valid, errors={res['errors']}")
+            self.assertEqual(res["errors"], [])
+
+        res4 = validate_mod.validate_ccda_file(os.path.join(SAMPLES_DIR, "sample_4_non_conforming_ccda.xml"))
+        self.assertFalse(res4["valid"])
+        self.assertGreaterEqual(len(res4["errors"]), 3)
+        self.assertEqual(validate_mod.main([os.path.join(SAMPLES_DIR, "sample_4_non_conforming_ccda.xml")]), 1)
+
+        # Prefix-colliding templateId .1.15 must NOT satisfy US Realm Header .1.1
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "careplan.xml")
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(
+                    '<ClinicalDocument xmlns="urn:hl7-org:v3">'
+                    '<templateId root="2.16.840.1.113883.10.20.22.1.15"/>'
+                    '<code code="52521-2"/>'
+                    '<effectiveTime value="20230514"/>'
+                    "<recordTarget><patientRole><patient><name>Test</name><birthTime value='19800101'/></patient></patientRole></recordTarget>"
+                    "</ClinicalDocument>"
+                )
+            res_cp = validate_mod.validate_ccda_file(p)
+            self.assertTrue(any("US Realm Header" in w for w in res_cp["warnings"]))
+
+    def test_generate_mapping_dashboard_snapshot_and_relpath(self):
+        gen_mod = _load_script_module("generate_mapping_dashboard", "generate_mapping_dashboard.py")
+        with tempfile.TemporaryDirectory() as td:
+            open(os.path.join(td, "a.xml"), "w").close()
+            open(os.path.join(td, "b.ccda"), "w").close()
+            open(os.path.join(td, "c.CDA"), "w").close()
+            open(os.path.join(td, "ignore.txt"), "w").close()
+            snap = gen_mod.snapshot_mtimes(td)
+            self.assertEqual(sorted(snap.keys()), ["a.xml", "b.ccda", "c.CDA"])
+
+            # TOCTOU FileNotFoundError during getmtime is safely ignored
+            with mock.patch("os.listdir", return_value=["vanished.xml"]), mock.patch(
+                "os.path.getmtime", side_effect=FileNotFoundError
+            ):
+                self.assertEqual(gen_mod.snapshot_mtimes(td), {})
+
+            with mock.patch("os.path.relpath", side_effect=ValueError("different drives")):
+                self.assertEqual(gen_mod._safe_relpath("D:\\out.html", "C:\\repo"), "D:\\out.html")
+
+    def test_convert_all_samples_fail_closed(self):
+        conv_mod = _load_script_module("convert_all_samples", "convert_all_samples.py")
+        with mock.patch.object(conv_mod, "parse_ccda_file", side_effect=RuntimeError("boom")):
+            self.assertEqual(conv_mod.main(), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

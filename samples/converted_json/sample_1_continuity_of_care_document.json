@@ -19,7 +19,10 @@
       "code_system_name": "Confidentiality"
     },
     "language": "en-US",
-    "set_id": null,
+    "set_id": {
+      "root": "2.16.840.1.113883.19.5",
+      "extension": "SET-009182"
+    },
     "version_number": "1",
     "template_ids": [
       "2.16.840.1.113883.10.20.22.1.1:2015-08-01",
@@ -312,15 +315,18 @@
             "reference_id": "allergy1"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "419199007",
+            "display_name": "Allergy to substance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2010-06-15"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -355,15 +361,18 @@
             "reference_id": "allergy2"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "414285001",
+            "display_name": "Food allergy",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "1992-04-10"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -1123,7 +1132,7 @@
           },
           "date": "2022-10-18",
           "status": "completed",
-          "negation": false,
+          "negated": false,
           "refusal_reason": null,
           "dose": null,
           "route": null,
@@ -1262,15 +1271,18 @@
             "reference_id": "allergy1"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "419199007",
+            "display_name": "Allergy to substance",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "2010-06-15"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -1305,15 +1317,18 @@
             "reference_id": "allergy2"
           },
           "allergy_type": {
-            "code": "ASSERTION",
-            "code_system": "2.16.840.1.113883.5.4",
-            "code_system_name": "ActCode"
+            "code": "414285001",
+            "display_name": "Food allergy",
+            "code_system": "2.16.840.1.113883.6.96",
+            "code_system_name": "SNOMED CT",
+            "type": "CD"
           },
           "status": "active",
           "effective_time": {
             "low": "1992-04-10"
           },
           "severity": null,
+          "criticality": null,
           "reactions": [
             {
               "reaction": {
@@ -2073,7 +2088,7 @@
           },
           "date": "2022-10-18",
           "status": "completed",
-          "negation": false,
+          "negated": false,
           "refusal_reason": null,
           "dose": null,
           "route": null,

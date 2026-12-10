@@ -70,7 +70,7 @@ The section router (`src/ccda_parser/sections/__init__.py`) classifies `<section
   - `sections`: Keyed dictionary of parsed clinical domain objects (`title`, `code`, `template_ids`, `narrative`, `tables`, and domain-specific `entries`, `panels`, `measurements`, or `results`).
 
 ### FR-5: Interfaces and Export Modes
-- **Python API (`src/ccda_parser/__init__.py`)**: Expose `CCDAParser`, `parse_ccda(xml_input, include_narrative=True, include_raw_tables=True, include_all_sections_list=False, sections_filter=None, strict=False)`, and `parse_ccda_file(file_path, **kwargs)`.
+- **Python API (`src/ccda_parser/__init__.py`)**: Expose `CCDAParser`, `parse_ccda(xml_source, include_narrative=True, include_raw_tables=True, include_all_sections_list=True, sections_filter=None, strict=False)`, and `parse_ccda_file(file_path, **kwargs)`.
 - **CLI (`parse.py`, `src/ccda_parser/cli.py`)**:
   - Single-file conversion to `stdout` or `-o <file.json>` with `--pretty` indentation.
   - Batch directory conversion (`parse.py samples/ -o json_out/ --pretty`).

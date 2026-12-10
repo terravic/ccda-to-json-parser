@@ -7,6 +7,7 @@ LOINC: 47519-4
 from typing import Any, Dict, List, Optional
 import xml.etree.ElementTree as ET
 
+from .header import parse_name
 from ..utils.code_utils import parse_code, parse_value_element
 from ..utils.date_utils import parse_effective_time
 from ..utils.narrative_utils import (
@@ -61,7 +62,7 @@ def parse_procedures_section(section_el: ET.Element, ref_map: Optional[Dict[str,
             assign_el = find_child(perf, "assignedEntity")
             if assign_el is not None:
                 person = find_child(assign_el, "assignedPerson")
-                p_name = get_text(find_child(person, "name")) if person is not None else None
+                p_name = (parse_name(find_child(person, "name")).get("full_name") or None) if person is not None else None
                 p_role = parse_code(find_child(assign_el, "code"))
                 performers.append({
                     "name": p_name,

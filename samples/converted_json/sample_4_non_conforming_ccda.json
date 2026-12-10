@@ -135,7 +135,9 @@
       "entries": [
         {
           "medication": {
-            "null_flavor": "OTH"
+            "reference_id": "missing_med_item_999",
+            "null_flavor": "OTH",
+            "display_name": null
           },
           "status": "active",
           "dose": {
@@ -203,6 +205,7 @@
           "status": "active",
           "effective_time": null,
           "severity": null,
+          "criticality": null,
           "reactions": [],
           "ids": []
         }
@@ -384,7 +387,9 @@
       "entries": [
         {
           "medication": {
-            "null_flavor": "OTH"
+            "reference_id": "missing_med_item_999",
+            "null_flavor": "OTH",
+            "display_name": null
           },
           "status": "active",
           "dose": {
@@ -452,6 +457,7 @@
           "status": "active",
           "effective_time": null,
           "severity": null,
+          "criticality": null,
           "reactions": [],
           "ids": []
         }

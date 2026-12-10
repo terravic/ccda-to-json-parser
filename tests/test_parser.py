@@ -179,16 +179,24 @@ class TestVisualizer(unittest.TestCase):
         self.assertIn("Metformin", html_out)
 
     def test_design_md_compliance_and_workspace_dashboard(self):
-        from ccda_parser.visualizer import (
-            detect_host_system_theme,
-            generate_workspace_dashboard_html,
-        )
+        from unittest import mock
+        from ccda_parser import visualizer as viz
 
-        host_theme = detect_host_system_theme()
-        self.assertIn(host_theme, ("light", "dark"))
+        viz._GSETTINGS_THEME_CACHE.clear()
+        clean_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("GTK_THEME", "COLORFGBG", "XDG_CONFIG_HOME", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")
+        }
+        clean_env["GTK_THEME"] = "Adwaita:light"
+        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+            viz.subprocess, "run", side_effect=AssertionError("gsettings should not run when GTK_THEME is explicit")
+        ):
+            host_theme = viz.detect_host_system_theme()
+            self.assertEqual(host_theme, "light")
 
-        project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        html_out = generate_workspace_dashboard_html(project_root)
+            project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            html_out = viz.generate_workspace_dashboard_html(project_root)
 
         # Typography: Instrument Serif, DM Sans, IBM Plex Mono, tabular-nums; self-contained offline assets
         self.assertIn("Instrument Serif", html_out)

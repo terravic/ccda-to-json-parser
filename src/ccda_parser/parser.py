@@ -2,16 +2,14 @@
 Core C-CDA (Consolidated Clinical Document Architecture) to JSON Parser Engine.
 """
 
-import json
 import logging
-from typing import Any, Dict, List, Optional, Union
+import os
+from typing import Any, Dict, Iterable, List, Optional, Tuple, Union
 import xml.etree.ElementTree as ET
 
-from .models import ParsedCCDA
-from .sections import identify_section_type, parse_header, parse_section
+from .sections import KNOWN_SECTION_TYPES, parse_header, parse_section
 from .utils.narrative_utils import build_id_reference_map
 from .utils.xml_utils import (
-    find_all_descendants,
     find_child,
     find_children,
     find_descendant,
@@ -19,6 +17,100 @@ from .utils.xml_utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def iter_section_dicts(sections: Dict[str, Any], section_keys: Iterable[str]) -> List[Dict[str, Any]]:
+    """Return a flat list of section dicts for one or more canonical section keys (handling duplicates)."""
+    out: List[Dict[str, Any]] = []
+    for key in section_keys:
+        sec = sections.get(key)
+        if not sec:
+            continue
+        if isinstance(sec, list):
+            out.extend(s for s in sec if isinstance(s, dict))
+        elif isinstance(sec, dict):
+            out.append(sec)
+    return out
+
+
+def collect_section_items(
+    sections: Dict[str, Any],
+    section_keys: Tuple[str, ...],
+    item_key: str = "entries",
+) -> List[Dict[str, Any]]:
+    """Collect entries/measurements/results across one or more section keys, supporting duplicate sections."""
+    items: List[Dict[str, Any]] = []
+    for sec in iter_section_dicts(sections, section_keys):
+        items.extend(sec.get(item_key) or [])
+    return items
+
+
+def _collect_nested_sections(container: ET.Element) -> List[ET.Element]:
+    """Collect top-level and recursively nested HL7 CDA <component>/<section> elements."""
+    found: List[ET.Element] = []
+    for comp in find_children(container, "component"):
+        sec = find_child(comp, "section")
+        if sec is not None:
+            found.append(sec)
+            found.extend(_collect_nested_sections(sec))
+    return found
+
+
+def build_clinical_summary(patient: Dict[str, Any], sections: Dict[str, Any]) -> Dict[str, Any]:
+    """Generate a high-level summary overview of the clinical document."""
+    patient_name = ""
+    if patient.get("name"):
+        patient_name = patient["name"].get("full_name", "")
+
+    dob = patient.get("birth_time")
+    gender = ""
+    if patient.get("gender"):
+        gender = patient["gender"].get("display_name") or patient["gender"].get("code") or ""
+
+    return {
+        "patient_name": patient_name,
+        "date_of_birth": dob,
+        "gender": gender,
+        "counts": {
+            "allergies": len(collect_section_items(sections, ("allergies",), "entries")),
+            "medications": len(
+                collect_section_items(
+                    sections,
+                    ("medications", "discharge_medications", "medications_administered"),
+                    "entries",
+                )
+            ),
+            "problems": len(
+                collect_section_items(
+                    sections,
+                    ("problems", "discharge_diagnoses", "admission_diagnoses"),
+                    "entries",
+                )
+            ),
+            "immunizations": len(collect_section_items(sections, ("immunizations",), "entries")),
+            "vital_signs": len(collect_section_items(sections, ("vital_signs",), "measurements")),
+            "lab_results": len(collect_section_items(sections, ("results",), "results")),
+            "encounters": len(collect_section_items(sections, ("encounters",), "entries")),
+            "procedures": len(collect_section_items(sections, ("procedures",), "entries")),
+        },
+        "available_sections": list(sections.keys()),
+    }
+
+
+def _normalize_sections_filter(
+    sections_filter: Optional[Iterable[str]],
+    available_keys: Iterable[str],
+) -> Optional[List[str]]:
+    if sections_filter is None:
+        return None
+    normalized = [str(s).strip().lower() for s in sections_filter if str(s).strip()]
+    if not normalized:
+        raise ValueError("sections_filter cannot be empty")
+    allowed = KNOWN_SECTION_TYPES | {k.lower() for k in available_keys}
+    unknown = [s for s in normalized if s not in allowed]
+    if unknown:
+        raise ValueError(f"Unknown section filter(s): {', '.join(unknown)}")
+    return normalized
 
 
 class CCDAParser:
@@ -31,62 +123,69 @@ class CCDAParser:
     def __init__(self, strict: bool = False):
         """
         Args:
-            strict: If True, raises exceptions on malformed sections; if False, catches and logs.
+            strict: If True, raises exceptions on non-ClinicalDocument roots or malformed sections;
+                    if False, catches and logs.
         """
         self.strict = strict
 
-    def parse(self, xml_source: Union[str, bytes, ET.Element]) -> Dict[str, Any]:
+    def parse(
+        self,
+        xml_source: Union[str, bytes, os.PathLike, ET.Element],
+        *,
+        is_file: Optional[bool] = None,
+        include_narrative: bool = True,
+        include_raw_tables: bool = True,
+        include_all_sections_list: bool = True,
+        sections_filter: Optional[Iterable[str]] = None,
+    ) -> Dict[str, Any]:
         """
         Parses a C-CDA XML source (file path, raw XML string/bytes, or ElementTree root)
         into a structured dictionary matching the C-CDA JSON schema.
         """
-        # Parse XML and strip namespaces
-        root = parse_xml(xml_source, strip_ns=True)
+        root = parse_xml(xml_source, strip_ns=True, is_file=is_file)
 
         # Ensure it's a ClinicalDocument
         if root.tag.lower() != "clinicaldocument":
-            # Sometimes wrapped in a root container or named differently
             found_doc = root.find(".//ClinicalDocument") or root.find(".//clinicaldocument")
             if found_doc is not None:
                 root = found_doc
-            elif not self.strict:
+            elif self.strict:
+                raise ValueError(f"Root element '{root.tag}' is not 'ClinicalDocument'")
+            else:
                 logger.warning(f"Root element '{root.tag}' is not 'ClinicalDocument'. Attempting best-effort parse.")
 
-        # Build reference lookup map from narrative IDs (e.g., #med1)
-        ref_map = build_id_reference_map(root)
+        # Build document-wide reference lookup map; per-section maps override duplicate local IDs
+        doc_ref_map = build_id_reference_map(root)
 
         # 1. Parse Header (Document Metadata & Patient Demographics)
         header_data = parse_header(root)
         patient_data = header_data.pop("patient", {})
 
-        # 2. Locate Sections
-        # Standard path: ClinicalDocument / component / structuredBody / component / section
+        # 2. Locate Sections (including nested subsections under structuredBody)
         sections_dict: Dict[str, Any] = {}
         all_sections_list: List[Dict[str, Any]] = []
 
-        # Find structuredBody
         structured_body = find_descendant(root, "component/structuredBody")
-        section_elements: List[ET.Element] = []
-
         if structured_body is not None:
-            for comp in find_children(structured_body, "component"):
-                sec = find_child(comp, "section")
-                if sec is not None:
-                    section_elements.append(sec)
+            section_elements = _collect_nested_sections(structured_body)
         else:
-            # Fallback: search for any section elements
             section_elements = list(root.iter("section"))
 
-        # 3. Parse each section
+        # 3. Parse each section with section-scoped reference priority
         for sec_el in section_elements:
             try:
-                sec_type, parsed_section = parse_section(sec_el, ref_map)
-                
-                # Add section type to parsed section dict
+                sec_ref_map = build_id_reference_map(sec_el)
+                effective_ref_map = {**doc_ref_map, **sec_ref_map} if sec_ref_map else doc_ref_map
+                sec_type, parsed_section = parse_section(sec_el, effective_ref_map)
+
+                if not include_narrative:
+                    parsed_section.pop("narrative", None)
+                if not include_raw_tables:
+                    parsed_section.pop("tables", None)
+
                 parsed_section["section_type"] = sec_type
                 all_sections_list.append(parsed_section)
 
-                # Store in sections_dict (group multiple sections of same type if present)
                 if sec_type in sections_dict:
                     existing = sections_dict[sec_type]
                     if isinstance(existing, list):
@@ -100,7 +199,6 @@ class CCDAParser:
                 logger.error(f"Error parsing section: {e}", exc_info=True)
                 if self.strict:
                     raise
-                # Fallback: record error in section
                 error_sec = {
                     "section_type": "error",
                     "error": str(e),
@@ -108,80 +206,67 @@ class CCDAParser:
                 }
                 all_sections_list.append(error_sec)
 
-        # 4. Build Quick Clinical Summary
-        summary = self._build_clinical_summary(patient_data, sections_dict)
+        # Apply validated section filter across sections, all_sections, and summary
+        allowed_sections = _normalize_sections_filter(sections_filter, sections_dict.keys())
+        if allowed_sections is not None:
+            allowed_set = set(allowed_sections)
+            sections_dict = {k: v for k, v in sections_dict.items() if k.lower() in allowed_set}
+            all_sections_list = [s for s in all_sections_list if (s.get("section_type") or "").lower() in allowed_set]
 
-        result = {
+        # 4. Build Quick Clinical Summary
+        summary = build_clinical_summary(patient_data, sections_dict)
+
+        result: Dict[str, Any] = {
             "document_meta": header_data,
             "patient": patient_data,
             "summary": summary,
             "sections": sections_dict,
-            "all_sections": all_sections_list,
         }
+        if include_all_sections_list:
+            result["all_sections"] = all_sections_list
 
         return result
 
     def _build_clinical_summary(self, patient: Dict[str, Any], sections: Dict[str, Any]) -> Dict[str, Any]:
         """Generates a high-level summary overview of the clinical document."""
-        patient_name = ""
-        if patient.get("name"):
-            patient_name = patient["name"].get("full_name", "")
-        
-        dob = patient.get("birth_time")
-        gender = ""
-        if patient.get("gender"):
-            gender = patient["gender"].get("display_name") or patient["gender"].get("code") or ""
-
-        # Counts
-        def get_entry_count(section_key: str) -> int:
-            sec = sections.get(section_key)
-            if not sec:
-                return 0
-            if isinstance(sec, list):
-                return sum(len(s.get("entries", [])) for s in sec)
-            return len(sec.get("entries", []))
-
-        def get_results_count() -> int:
-            sec = sections.get("results")
-            if not sec:
-                return 0
-            if isinstance(sec, list):
-                return sum(len(s.get("results", [])) for s in sec)
-            return len(sec.get("results", []))
-
-        def get_vitals_count() -> int:
-            sec = sections.get("vital_signs")
-            if not sec:
-                return 0
-            if isinstance(sec, list):
-                return sum(len(s.get("measurements", [])) for s in sec)
-            return len(sec.get("measurements", []))
-
-        return {
-            "patient_name": patient_name,
-            "date_of_birth": dob,
-            "gender": gender,
-            "counts": {
-                "allergies": get_entry_count("allergies"),
-                "medications": get_entry_count("medications") + get_entry_count("discharge_medications"),
-                "problems": get_entry_count("problems"),
-                "immunizations": get_entry_count("immunizations"),
-                "vital_signs": get_vitals_count(),
-                "lab_results": get_results_count(),
-                "encounters": get_entry_count("encounters"),
-                "procedures": get_entry_count("procedures"),
-            },
-            "available_sections": list(sections.keys()),
-        }
+        return build_clinical_summary(patient, sections)
 
 
-def parse_ccda(xml_source: Union[str, bytes, ET.Element], strict: bool = False) -> Dict[str, Any]:
-    """Convenience function to parse C-CDA string/bytes or Element."""
+def parse_ccda(
+    xml_source: Union[str, bytes, ET.Element],
+    include_narrative: bool = True,
+    include_raw_tables: bool = True,
+    include_all_sections_list: bool = True,
+    sections_filter: Optional[Iterable[str]] = None,
+    strict: bool = False,
+) -> Dict[str, Any]:
+    """Convenience function to parse inline C-CDA XML string, bytes, or Element (never opens files)."""
     parser = CCDAParser(strict=strict)
-    return parser.parse(xml_source)
+    return parser.parse(
+        xml_source,
+        is_file=False,
+        include_narrative=include_narrative,
+        include_raw_tables=include_raw_tables,
+        include_all_sections_list=include_all_sections_list,
+        sections_filter=sections_filter,
+    )
 
 
-def parse_ccda_file(file_path: str, strict: bool = False) -> Dict[str, Any]:
-    """Convenience function to parse a C-CDA XML file from disk."""
+def parse_ccda_file(
+    file_path: Union[str, os.PathLike],
+    include_narrative: bool = True,
+    include_raw_tables: bool = True,
+    include_all_sections_list: bool = True,
+    sections_filter: Optional[Iterable[str]] = None,
+    strict: bool = False,
+) -> Dict[str, Any]:
+    """Convenience function to parse a C-CDA XML file from disk (rejects inline XML strings)."""
     parser = CCDAParser(strict=strict)
-    return parser.parse(file_path)
+    return parser.parse(
+        file_path,
+        is_file=True,
+        include_narrative=include_narrative,
+        include_raw_tables=include_raw_tables,
+        include_all_sections_list=include_all_sections_list,
+        sections_filter=sections_filter,
+    )
