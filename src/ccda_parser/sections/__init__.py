@@ -2,7 +2,7 @@
 Modular Section Parsers and Section Router for C-CDA documents.
 """
 
-from typing import Any, Callable, Dict, FrozenSet, Optional, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Mapping, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from .allergies import parse_allergies_section
@@ -93,7 +93,7 @@ LOINC_MAP: Dict[str, str] = {
 }
 
 # Parser function dispatch table
-PARSER_FUNCTIONS: Dict[str, Callable[[ET.Element, Optional[Dict[str, str]]], Dict[str, Any]]] = {
+PARSER_FUNCTIONS: Dict[str, Callable[..., Dict[str, Any]]] = {
     "allergies": parse_allergies_section,
     "medications": parse_medications_section,
     "medications_administered": parse_medications_section,
@@ -113,77 +113,82 @@ KNOWN_SECTION_TYPES: FrozenSet[str] = frozenset(
     set(TEMPLATE_MAP.values()) | set(LOINC_MAP.values()) | set(PARSER_FUNCTIONS.keys()) | {"generic_section"}
 )
 
+# Ordered title keyword rules (order matters for overlapping terms like discharge/assessment)
+_TITLE_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("allerg", "adverse"), "allergies"),
+    (("immuniz", "vaccin"), "immunizations"),
+    (("vital",), "vital_signs"),
+    (("result", "lab", "diagnostic"), "results"),
+    (("encounter", "visit"), "encounters"),
+    (("procedure", "surger", "operation"), "procedures"),
+    (("social", "smoking", "tobacco"), "social_history"),
+    (("plan of", "care plan", "treatment plan"), "plan_of_care"),
+    (("hospital course",), "hospital_course"),
+    (("chief complaint",), "chief_complaint"),
+    (("referral",), "reason_for_referral"),
+    (("discharge instruction",), "hospital_discharge_instructions"),
+    (("assessment",), "assessment_and_plan"),
+)
+_MEDICATION_TITLE_KEYWORDS = ("medicat", "medicine", "prescription", "drug")
+_PROBLEM_TITLE_KEYWORDS = ("problem", "condition", "diagnos")
+
 
 def identify_section_type(section_el: ET.Element) -> str:
     """
     Identifies the canonical section type string (e.g., 'allergies', 'medications')
     using template IDs, LOINC code, or title heuristics.
     """
-    # 1. Match by templateId
-    tids = get_template_ids(section_el)
-    for tid in tids:
-        raw_root = tid.split(":")[0] if ":" in tid else tid
+    for tid in get_template_ids(section_el):
+        raw_root = tid.split(":", 1)[0]
         if raw_root in TEMPLATE_MAP:
             return TEMPLATE_MAP[raw_root]
 
-    # 2. Match by LOINC / section code
-    code_el = find_child(section_el, "code")
-    code_dict = parse_code(code_el)
+    code_dict = parse_code(find_child(section_el, "code"))
     if code_dict and code_dict.get("code") in LOINC_MAP:
         return LOINC_MAP[code_dict["code"]]
 
-    # 3. Match by title heuristic
     title = (get_text(find_child(section_el, "title")) or "").lower()
-    if "allerg" in title or "adverse" in title:
+    if any(kw in title for kw in ("allerg", "adverse")):
         return "allergies"
-    if "medicat" in title or "medicine" in title or "prescription" in title or "drug" in title:
+    if any(kw in title for kw in _MEDICATION_TITLE_KEYWORDS):
         if "discharge" in title:
             return "discharge_medications"
         if "admin" in title:
             return "medications_administered"
         return "medications"
-    if "problem" in title or "condition" in title or "diagnos" in title:
+    if any(kw in title for kw in _PROBLEM_TITLE_KEYWORDS):
         if "discharge" in title:
             return "discharge_diagnoses"
         if "admission" in title:
             return "admission_diagnoses"
         return "problems"
-    if "immuniz" in title or "vaccin" in title:
-        return "immunizations"
-    if "vital" in title:
-        return "vital_signs"
-    if "result" in title or "lab" in title or "diagnostic" in title:
-        return "results"
-    if "encounter" in title or "visit" in title:
-        return "encounters"
-    if "procedure" in title or "surger" in title or "operation" in title:
-        return "procedures"
-    if "social" in title or "smoking" in title or "tobacco" in title:
-        return "social_history"
-    if "plan of" in title or "care plan" in title or "treatment plan" in title:
-        return "plan_of_care"
-    if "hospital course" in title:
-        return "hospital_course"
-    if "chief complaint" in title:
-        return "chief_complaint"
-    if "referral" in title:
-        return "reason_for_referral"
-    if "discharge instruction" in title:
-        return "hospital_discharge_instructions"
-    if "assessment" in title:
-        return "assessment_and_plan"
 
-    # Fallback to normalized title slug or "generic"
-    slug = "".join(c if c.isalnum() else "_" for c in title.lower()).strip("_")
+    for keywords, sec_type in _TITLE_RULES[1:]:
+        if any(kw in title for kw in keywords):
+            return sec_type
+
+    slug = "".join(c if c.isalnum() else "_" for c in title).strip("_")
     return slug or "generic_section"
 
 
-def parse_section(section_el: ET.Element, ref_map: Optional[Dict[str, str]] = None) -> Tuple[str, Dict[str, Any]]:
+def parse_section(
+    section_el: ET.Element,
+    ref_map: Optional[Mapping[str, str]] = None,
+    *,
+    include_narrative: bool = True,
+    include_raw_tables: bool = True,
+    section_type: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any]]:
     """
     Parses a section element using the appropriate specialized or generic parser.
     Returns (section_type_key, parsed_data_dict).
     """
-    sec_type = identify_section_type(section_el)
+    sec_type = section_type or identify_section_type(section_el)
     parser_fn = PARSER_FUNCTIONS.get(sec_type, parse_generic_section)
-    parsed = parser_fn(section_el, ref_map)
+    parsed = parser_fn(
+        section_el,
+        ref_map,
+        include_narrative=include_narrative,
+        include_raw_tables=include_raw_tables,
+    )
     return sec_type, parsed

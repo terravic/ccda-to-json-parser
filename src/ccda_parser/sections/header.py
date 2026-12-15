@@ -8,7 +8,6 @@ import xml.etree.ElementTree as ET
 from ..utils.code_utils import parse_code
 from ..utils.date_utils import parse_effective_time, parse_hl7_date
 from ..utils.xml_utils import (
-    find_all_descendants,
     find_child,
     find_children,
     find_descendant,
@@ -18,6 +17,26 @@ from ..utils.xml_utils import (
     get_text,
     parse_id_element,
 )
+
+
+def _parse_organization(org_el: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
+    if org_el is None:
+        return None
+    return {
+        "name": get_text(find_child(org_el, "name")) or None,
+        "ids": get_ids(org_el),
+        "addresses": [parse_address(a) for a in find_children(org_el, "addr")],
+        "telecoms": [parse_telecom(t) for t in find_children(org_el, "telecom")],
+    }
+
+
+def _parse_child_codes(parent: ET.Element, tag: str) -> List[Dict[str, Any]]:
+    codes: List[Dict[str, Any]] = []
+    for child in find_children(parent, tag):
+        parsed = parse_code(child)
+        if parsed:
+            codes.append(parsed)
+    return codes
 
 
 def parse_name(name_el: Optional[ET.Element]) -> Dict[str, Any]:
@@ -34,16 +53,7 @@ def parse_name(name_el: Optional[ET.Element]) -> Dict[str, Any]:
     middle_names = given_names[1:] if len(given_names) > 1 else []
     last_name = family_names[0] if family_names else ""
 
-    parts = []
-    if prefixes:
-        parts.extend(prefixes)
-    if given_names:
-        parts.extend(given_names)
-    if family_names:
-        parts.extend(family_names)
-    if suffixes:
-        parts.extend(suffixes)
-
+    parts = prefixes + given_names + family_names + suffixes
     full_name = " ".join(parts) if parts else get_text(name_el)
 
     result: Dict[str, Any] = {
@@ -146,89 +156,47 @@ def parse_patient_demographics(root: ET.Element) -> Dict[str, Any]:
     }
 
     if patient_el is not None:
-        # Names
-        name_elements = find_children(patient_el, "name")
-        names = [parse_name(n) for n in name_elements]
+        names = [parse_name(n) for n in find_children(patient_el, "name")]
         demographics["name"] = names[0] if names else None
         demographics["names"] = names
+        demographics["gender"] = parse_code(find_child(patient_el, "administrativeGenderCode"))
+        demographics["birth_time"] = parse_hl7_date(get_attr(find_child(patient_el, "birthTime"), "value"))
+        demographics["marital_status"] = parse_code(find_child(patient_el, "maritalStatusCode"))
 
-        # Gender
-        gender_el = find_child(patient_el, "administrativeGenderCode")
-        demographics["gender"] = parse_code(gender_el)
-
-        # Date of Birth
-        birth_el = find_child(patient_el, "birthTime")
-        demographics["birth_time"] = parse_hl7_date(get_attr(birth_el, "value")) if birth_el is not None else None
-
-        # Marital Status
-        marital_el = find_child(patient_el, "maritalStatusCode")
-        demographics["marital_status"] = parse_code(marital_el)
-
-        # Race (including sdtc extensions)
-        races = []
-        for race_el in find_children(patient_el, "raceCode"):
-            rc = parse_code(race_el)
-            if rc:
-                races.append(rc)
+        races = _parse_child_codes(patient_el, "raceCode")
         demographics["race"] = races[0] if races else None
         demographics["races"] = races
 
-        # Ethnicity (including sdtc extensions)
-        ethnicities = []
-        for eth_el in find_children(patient_el, "ethnicGroupCode"):
-            ec = parse_code(eth_el)
-            if ec:
-                ethnicities.append(ec)
+        ethnicities = _parse_child_codes(patient_el, "ethnicGroupCode")
         demographics["ethnicity"] = ethnicities[0] if ethnicities else None
         demographics["ethnicities"] = ethnicities
 
-        # Language communication
         languages = []
         for lang_el in find_children(patient_el, "languageCommunication"):
-            lang_code_el = find_child(lang_el, "languageCode")
-            mode_el = find_child(lang_el, "modeCode")
             pref_el = find_child(lang_el, "preferenceInd")
-            prof_el = find_child(lang_el, "proficiencyLevelCode")
-
             languages.append({
-                "language": get_attr(lang_code_el, "code"),
-                "mode": parse_code(mode_el),
-                "preferred": (get_attr(pref_el, "value") or "").strip().lower() == "true" if pref_el is not None else False,
-                "proficiency": parse_code(prof_el),
+                "language": get_attr(find_child(lang_el, "languageCode"), "code"),
+                "mode": parse_code(find_child(lang_el, "modeCode")),
+                "preferred": (get_attr(pref_el, "value") or "").strip().lower() == "true",
+                "proficiency": parse_code(find_child(lang_el, "proficiencyLevelCode")),
             })
         demographics["languages"] = languages
 
-        # Guardians
         guardians = []
         for guard_el in find_children(patient_el, "guardian"):
             guard_person = find_child(guard_el, "guardianPerson")
-            guard_name = parse_name(find_child(guard_person, "name")) if guard_person is not None else None
-            guard_addr = [parse_address(a) for a in find_children(guard_el, "addr")]
-            guard_tele = [parse_telecom(t) for t in find_children(guard_el, "telecom")]
-            guard_code = parse_code(find_child(guard_el, "code"))
-
             guardians.append({
-                "relationship": guard_code,
-                "name": guard_name,
-                "addresses": guard_addr,
-                "telecoms": guard_tele,
+                "relationship": parse_code(find_child(guard_el, "code")),
+                "name": parse_name(find_child(guard_person, "name")) if guard_person is not None else None,
+                "addresses": [parse_address(a) for a in find_children(guard_el, "addr")],
+                "telecoms": [parse_telecom(t) for t in find_children(guard_el, "telecom")],
             })
         if guardians:
             demographics["guardians"] = guardians
 
-    # Provider / Organization
-    org_el = find_child(patient_role, "providerOrganization")
-    if org_el is not None:
-        org_name = get_text(find_child(org_el, "name"))
-        org_addr = [parse_address(a) for a in find_children(org_el, "addr")]
-        org_tele = [parse_telecom(t) for t in find_children(org_el, "telecom")]
-        org_ids = get_ids(org_el)
-        demographics["provider_organization"] = {
-            "name": org_name or None,
-            "ids": org_ids,
-            "addresses": org_addr,
-            "telecoms": org_tele,
-        }
+    provider_org = _parse_organization(find_child(patient_role, "providerOrganization"))
+    if provider_org is not None:
+        demographics["provider_organization"] = provider_org
 
     return demographics
 
@@ -237,29 +205,20 @@ def parse_authors(root: ET.Element) -> List[Dict[str, Any]]:
     """Extract authors from C-CDA header."""
     authors = []
     for author_el in find_children(root, "author"):
-        time_el = find_child(author_el, "time")
         assigned_el = find_child(author_el, "assignedAuthor")
         if assigned_el is None:
             continue
 
         person_el = find_child(assigned_el, "assignedPerson")
-        org_el = find_child(assigned_el, "representedOrganization")
-
-        author_data: Dict[str, Any] = {
-            "time": parse_hl7_date(get_attr(time_el, "value")) if time_el is not None else None,
+        authors.append({
+            "time": parse_hl7_date(get_attr(find_child(author_el, "time"), "value")),
             "ids": get_ids(assigned_el),
             "code": parse_code(find_child(assigned_el, "code")),
             "person": parse_name(find_child(person_el, "name")) if person_el is not None else None,
-            "organization": {
-                "name": get_text(find_child(org_el, "name")) if org_el is not None else None,
-                "ids": get_ids(org_el) if org_el is not None else [],
-                "addresses": [parse_address(a) for a in find_children(org_el, "addr")] if org_el is not None else [],
-                "telecoms": [parse_telecom(t) for t in find_children(org_el, "telecom")] if org_el is not None else [],
-            } if org_el is not None else None,
+            "organization": _parse_organization(find_child(assigned_el, "representedOrganization")),
             "addresses": [parse_address(a) for a in find_children(assigned_el, "addr")],
             "telecoms": [parse_telecom(t) for t in find_children(assigned_el, "telecom")],
-        }
-        authors.append(author_data)
+        })
     return authors
 
 

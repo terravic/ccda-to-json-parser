@@ -21,6 +21,21 @@ _ISO_RE = re.compile(
 _HL7_TS_RE = re.compile(
     r"^(\d{4}|\d{6}|\d{8}|\d{10}|\d{12}|\d{14})(?:\.(\d+))?(?:([+-])(\d{2}|\d{4})|(Z))?$"
 )
+_PERIOD_UNIT_NAMES: Dict[str, str] = {
+    "h": "hours",
+    "d": "days",
+    "wk": "weeks",
+    "mo": "months",
+    "min": "minutes",
+    "s": "seconds",
+}
+_HOURLY_PERIOD_LABELS: Dict[str, str] = {
+    "24": "Daily",
+    "12": "Twice daily (q12h)",
+    "8": "Three times daily (q8h)",
+    "6": "Four times daily (q6h)",
+    "4": "Every 4 hours (q4h)",
+}
 
 
 def _valid_calendar_and_time(
@@ -175,33 +190,17 @@ def parse_effective_time(elem: Optional[ET.Element]) -> Optional[Union[str, Dict
 
     result: Dict[str, Any] = {}
 
-    # Case 2: Interval with <low> and/or <high>
-    low_el = find_child(elem, "low")
-    if low_el is not None:
-        low_nf = get_null_flavor(low_el)
-        if low_nf:
-            result["low"] = {"null_flavor": low_nf}
+    # Case 2: Interval bounds (<low>, <high>, <center>)
+    for bound in ("low", "high", "center"):
+        bound_el = find_child(elem, bound)
+        if bound_el is None:
+            continue
+        bound_nf = get_null_flavor(bound_el)
+        if bound_nf:
+            result[bound] = {"null_flavor": bound_nf}
         else:
-            low_val = get_attr(low_el, "value")
-            result["low"] = parse_hl7_date(low_val) if low_val else None
-
-    high_el = find_child(elem, "high")
-    if high_el is not None:
-        high_nf = get_null_flavor(high_el)
-        if high_nf:
-            result["high"] = {"null_flavor": high_nf}
-        else:
-            high_val = get_attr(high_el, "value")
-            result["high"] = parse_hl7_date(high_val) if high_val else None
-
-    center_el = find_child(elem, "center")
-    if center_el is not None:
-        center_nf = get_null_flavor(center_el)
-        if center_nf:
-            result["center"] = {"null_flavor": center_nf}
-        else:
-            center_val = get_attr(center_el, "value")
-            result["center"] = parse_hl7_date(center_val) if center_val else None
+            bound_val = get_attr(bound_el, "value")
+            result[bound] = parse_hl7_date(bound_val) if bound_val else None
 
     width_el = find_child(elem, "width")
     if width_el is not None:
@@ -221,35 +220,15 @@ def parse_effective_time(elem: Optional[ET.Element]) -> Optional[Union[str, Dict
             "human_readable": format_period(p_val, p_unit) if p_val and p_unit else None,
         }
 
-    if not result:
-        return None
-
-    # If only low is present and high is absent, or vice versa, return clean dict
-    return result
+    return result or None
 
 
 def format_period(value: str, unit: str) -> str:
     """Format HL7 period unit into human-readable frequency."""
-    unit_map = {
-        "h": "hours",
-        "d": "days",
-        "wk": "weeks",
-        "mo": "months",
-        "min": "minutes",
-        "s": "seconds",
-    }
-    unit_name = unit_map.get(unit.lower(), unit)
+    unit_low = unit.lower()
+    unit_name = _PERIOD_UNIT_NAMES.get(unit_low, unit)
     if value == "1":
-        unit_name = unit_name.rstrip("s")
-        return f"Every {unit_name}"
-    elif value == "24" and unit.lower() == "h":
-        return "Daily"
-    elif value == "12" and unit.lower() == "h":
-        return "Twice daily (q12h)"
-    elif value == "8" and unit.lower() == "h":
-        return "Three times daily (q8h)"
-    elif value == "6" and unit.lower() == "h":
-        return "Four times daily (q6h)"
-    elif value == "4" and unit.lower() == "h":
-        return "Every 4 hours (q4h)"
+        return f"Every {unit_name.rstrip('s')}"
+    if unit_low == "h" and value in _HOURLY_PERIOD_LABELS:
+        return _HOURLY_PERIOD_LABELS[value]
     return f"Every {value} {unit_name}"

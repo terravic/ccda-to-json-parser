@@ -2,7 +2,7 @@
 Data models and JSON schema definitions for C-CDA Parsed Clinical Data.
 """
 
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 import json
 from typing import Any, Dict, List, Optional
 

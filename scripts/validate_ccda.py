@@ -8,7 +8,8 @@ templateIds, patient demographics, and section structures.
 import argparse
 import os
 import sys
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
+import xml.etree.ElementTree as ET
 
 # Ensure src is in Python path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
@@ -25,17 +26,66 @@ from ccda_parser.utils.xml_utils import (
     parse_xml,
 )
 
+_US_REALM_HEADER_OID = "2.16.840.1.113883.10.20.22.1.1"
+_PLACEHOLDER_DOC_CODE = "00000-0"
 
-def validate_ccda_file(xml_path: str) -> dict:
-    errors = []
-    warnings = []
-    info = []
 
-    if not os.path.isfile(xml_path):
-        return {"valid": False, "errors": [f"File not found: {xml_path}"], "warnings": [], "info": []}
+def _validate_patient(root: ET.Element, errors: List[str], warnings: List[str]) -> None:
+    patient_role = find_descendant(root, "recordTarget/patientRole")
+    if patient_role is None:
+        errors.append("Missing required <recordTarget>/<patientRole> element")
+        return
+
+    patient_el = find_child(patient_role, "patient")
+    if patient_el is None:
+        errors.append("Missing <patient> element inside patientRole")
+        return
+
+    name_el = find_child(patient_el, "name")
+    if name_el is None or not get_text(name_el):
+        warnings.append("Missing patient <name> element")
+
+    gender_el = find_child(patient_el, "administrativeGenderCode")
+    if gender_el is None or not get_attr(gender_el, "code"):
+        warnings.append("Missing patient <administrativeGenderCode>")
+
+    birth_val = get_attr(find_child(patient_el, "birthTime"), "value")
+    if not birth_val:
+        warnings.append("Missing patient <birthTime>")
+    elif not is_valid_iso_date_or_ts(parse_hl7_date(birth_val)):
+        errors.append(f"Malformed patient <birthTime value='{birth_val}'/>")
+
+
+def _validate_sections(root: ET.Element, warnings: List[str], info: List[str]) -> None:
+    structured_body = find_descendant(root, "component/structuredBody")
+    if structured_body is None:
+        warnings.append("Missing <structuredBody> in document body (might be non-XML body or narrative-only)")
+        return
+
+    sections = list(structured_body.iter("section"))
+    info.append(f"Found {len(sections)} clinical sections in structuredBody")
+    for idx, section in enumerate(sections, 1):
+        title = get_text(find_child(section, "title"))
+        sec_code = get_attr(find_child(section, "code"), "code")
+        entries = find_children(section, "entry")
+        if not title:
+            warnings.append(f"Section {idx} is missing a <title> element")
+        if not sec_code:
+            warnings.append(f"Section {idx} ('{title or 'Untitled'}') is missing a LOINC <code> element")
+        info.append(
+            f"  Section {idx}: '{title or '(No Title)'}' [Code: {sec_code or 'No Code'}] ({len(entries)} structured entries)"
+        )
+
+
+def validate_ccda_file(xml_path: str) -> Dict[str, Any]:
+    errors: List[str] = []
+    warnings: List[str] = []
+    info: List[str] = []
 
     try:
         root = parse_xml(xml_path, strip_ns=True, is_file=True)
+    except (FileNotFoundError, IsADirectoryError):
+        return {"valid": False, "errors": [f"File not found: {xml_path}"], "warnings": [], "info": []}
     except Exception as e:
         return {"valid": False, "errors": [f"XML Parsing Error: {e}"], "warnings": [], "info": []}
 
@@ -43,77 +93,34 @@ def validate_ccda_file(xml_path: str) -> dict:
         errors.append(f"Root tag must be 'ClinicalDocument', found '{root.tag}'")
 
     # Check US Realm Header Template ID (exact root OID match)
-    doc_tids = get_template_ids(root)
-    if not has_template_id(doc_tids, "2.16.840.1.113883.10.20.22.1.1"):
-        warnings.append("Missing standard US Realm Header templateId (2.16.840.1.113883.10.20.22.1.1)")
+    if not has_template_id(get_template_ids(root), _US_REALM_HEADER_OID):
+        warnings.append(f"Missing standard US Realm Header templateId ({_US_REALM_HEADER_OID})")
     else:
         info.append("Found US Realm Header templateId")
 
     # Document Type Code (LOINC)
     code_el = find_child(root, "code")
-    doc_code = get_attr(code_el, "code") if code_el is not None else None
+    doc_code = get_attr(code_el, "code")
     if not doc_code:
         warnings.append("Missing or empty document type <code code='...'/> element in header")
-    elif doc_code.strip() == "00000-0":
-        errors.append("Invalid placeholder document type code '00000-0' in header")
+    elif doc_code.strip() == _PLACEHOLDER_DOC_CODE:
+        errors.append(f"Invalid placeholder document type code '{_PLACEHOLDER_DOC_CODE}' in header")
     else:
         disp_name = get_attr(code_el, "displayName") or ""
         info.append(f"Document Code: {doc_code} ({disp_name})")
 
     # Effective Time (must be valid HL7/ISO-8601 timestamp; matches visualizer CRITICAL rule)
-    eff_time = find_child(root, "effectiveTime")
-    eff_val = get_attr(eff_time, "value") if eff_time is not None else None
+    eff_val = get_attr(find_child(root, "effectiveTime"), "value")
     if not eff_val:
         errors.append("Missing or empty document <effectiveTime value='...'/> in header")
-    else:
-        parsed_eff = parse_hl7_date(eff_val)
-        if not is_valid_iso_date_or_ts(parsed_eff):
-            errors.append(f"Malformed document <effectiveTime value='{eff_val}'/> in header")
+    elif not is_valid_iso_date_or_ts(parse_hl7_date(eff_val)):
+        errors.append(f"Malformed document <effectiveTime value='{eff_val}'/> in header")
 
-    # Patient demographics
-    patient_role = find_descendant(root, "recordTarget/patientRole")
-    if patient_role is None:
-        errors.append("Missing required <recordTarget>/<patientRole> element")
-    else:
-        patient_el = find_child(patient_role, "patient")
-        if patient_el is None:
-            errors.append("Missing <patient> element inside patientRole")
-        else:
-            name_el = find_child(patient_el, "name")
-            if name_el is None or not get_text(name_el):
-                warnings.append("Missing patient <name> element")
-            gender_el = find_child(patient_el, "administrativeGenderCode")
-            if gender_el is None or not get_attr(gender_el, "code"):
-                warnings.append("Missing patient <administrativeGenderCode>")
-            birth_el = find_child(patient_el, "birthTime")
-            birth_val = get_attr(birth_el, "value") if birth_el is not None else None
-            if not birth_val:
-                warnings.append("Missing patient <birthTime>")
-            else:
-                parsed_birth = parse_hl7_date(birth_val)
-                if not is_valid_iso_date_or_ts(parsed_birth):
-                    errors.append(f"Malformed patient <birthTime value='{birth_val}'/>")
+    _validate_patient(root, errors, warnings)
+    _validate_sections(root, warnings, info)
 
-    # Structured Body & Sections
-    structured_body = find_descendant(root, "component/structuredBody")
-    if structured_body is None:
-        warnings.append("Missing <structuredBody> in document body (might be non-XML body or narrative-only)")
-    else:
-        sections = list(structured_body.iter("section"))
-        info.append(f"Found {len(sections)} clinical sections in structuredBody")
-        for i, s in enumerate(sections, 1):
-            title = get_text(find_child(s, "title"))
-            s_code = get_attr(find_child(s, "code"), "code")
-            entries = find_children(s, "entry")
-            if not title:
-                warnings.append(f"Section {i} is missing a <title> element")
-            if not s_code:
-                warnings.append(f"Section {i} ('{title or 'Untitled'}') is missing a LOINC <code> element")
-            info.append(f"  Section {i}: '{title or '(No Title)'}' [Code: {s_code or 'No Code'}] ({len(entries)} structured entries)")
-
-    is_valid = len(errors) == 0
     return {
-        "valid": is_valid,
+        "valid": len(errors) == 0,
         "errors": errors,
         "warnings": warnings,
         "info": info,
@@ -127,30 +134,30 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     all_valid = True
     for file_path in args.files:
-        res = validate_ccda_file(file_path)
-        if not res["valid"]:
+        report = validate_ccda_file(file_path)
+        if not report["valid"]:
             all_valid = False
         print("\n" + "=" * 60)
         print(f" C-CDA VALIDATION REPORT: {file_path}")
         print("=" * 60)
-        print(f" Status: {'VALID C-CDA' if res['valid'] else 'INVALID / ERRORS FOUND'}\n")
+        print(f" Status: {'VALID C-CDA' if report['valid'] else 'INVALID / ERRORS FOUND'}\n")
 
-        if res["errors"]:
+        if report["errors"]:
             print(" ERRORS:")
-            for e in res["errors"]:
-                print(f"  [ERROR] {e}")
+            for err in report["errors"]:
+                print(f"  [ERROR] {err}")
             print()
 
-        if res["warnings"]:
+        if report["warnings"]:
             print(" WARNINGS:")
-            for w in res["warnings"]:
-                print(f"  [WARN]  {w}")
+            for warn in report["warnings"]:
+                print(f"  [WARN]  {warn}")
             print()
 
-        if res["info"]:
+        if report["info"]:
             print(" DETAILS:")
-            for inf in res["info"]:
-                print(f"  [INFO]  {inf}")
+            for detail in report["info"]:
+                print(f"  [INFO]  {detail}")
             print()
 
         print("=" * 60 + "\n")

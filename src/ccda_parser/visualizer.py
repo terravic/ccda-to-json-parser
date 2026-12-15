@@ -16,7 +16,6 @@ specifications defined in DESIGN.md:
   scroll position, active tabs, SVG pan/zoom, or 3D camera orientation.
 """
 
-import copy
 import html
 import json
 import math
@@ -28,9 +27,15 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 
 from .dashboard_spec import MAPPING_SECTIONS, MOLECULAR_LIBRARY, VOCABULARY_REGISTRY
-from .parser import collect_section_items, iter_section_dicts, parse_ccda_file
+from .parser import (
+    MEDICATION_SECTION_KEYS,
+    PROBLEM_SECTION_KEYS,
+    collect_panel_items,
+    collect_section_items,
+    parse_ccda,
+)
 from .utils.date_utils import is_valid_iso_date_or_ts as _is_iso_date_or_ts
-from .utils.xml_utils import has_template_id
+from .utils.xml_utils import CCDA_FILE_EXTENSIONS, has_template_id
 
 # Standard adult physiological reference intervals used when C-CDA Vital Signs omit <referenceRange>
 DEFAULT_VITAL_RANGES: Dict[str, Tuple[float, float]] = {
@@ -44,9 +49,107 @@ DEFAULT_VITAL_RANGES: Dict[str, Tuple[float, float]] = {
     "39156-5": (18.5, 24.9),   # BMI kg/m2
 }
 
+# Semantic Data Visualization Palette (DESIGN.md Section 5)
+_COLOR_TEAL = "#0D9488"
+_COLOR_AMBER = "#D97706"
+_COLOR_INDIGO = "#4F46E5"
+_COLOR_EMERALD = "#059669"
+_COLOR_CRIMSON = "#E11D48"
+
+_ABNORMAL_INTERP_CODES = frozenset({"H", "HH", "L", "LL", "A", "AA"})
+_US_REALM_HEADER_OID = "2.16.840.1.113883.10.20.22.1.1"
+_HEATMAP_ROWS: Tuple[str, ...] = (
+    "Header",
+    "Allergies",
+    "Medications",
+    "Problems",
+    "Vital Signs",
+    "Lab Results",
+    "Immunizations",
+    "Procedures & Visits",
+)
+_VOCAB_KEYS: Tuple[str, ...] = ("loinc", "snomed", "rxnorm", "icd10", "cvx", "cpt", "ucum")
+_RX_MOL_ALIAS: Dict[str, str] = {"259255": "617314"}  # Atorvastatin RxNorm variant -> canonical 3D structure
+
+_CLINICAL_LABEL_STRIP_RE = re.compile(r"\s*\[.*?\]|\s+in\s+(Blood|Serum|Plasma|Arterial blood).*$")
+_CLINICAL_LABEL_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
+    ("systolic blood pressure", "Systolic BP"),
+    ("diastolic blood pressure", "Diastolic BP"),
+    ("body mass index (bmi)", "Body Mass Index"),
+    ("natriuretic peptide.b prohormone n-terminal", "NT-proBNP"),
+    ("troponin t.cardiac", "Cardiac Troponin T"),
+    ("hematocrit of blood", "Hematocrit"),
+    ("hemoglobin a1c/hemoglobin.total", "Hemoglobin A1c"),
+    ("sulfonamide antibacterial", "Sulfonamides"),
+    ("outpatient consultation, moderate-high complexity", "Outpatient Consult"),
+    ("electrocardiogram, routine ecg with at least 12 leads", "12-Lead ECG"),
+    ("external electrocardiographic recording", "Ambulatory ECG"),
+    ("computed tomography, abdomen and pelvis", "CT Abdomen/Pelvis"),
+    ("introduction of needle or intracatheter, vein", "IV Catheterization"),
+    ("laparoscopy, abdomen, peritoneum, and omentum", "Diagnostic Laparoscopy"),
+    ("influenza, seasonal, injectable, preservative free", "Influenza Vaccine"),
+    ("influenza, injectable, madin darby canine kidney", "Influenza Vaccine"),
+)
 
 _GSETTINGS_THEME_CACHE: Dict[Tuple[str, str, str], Tuple[float, Optional[str]]] = {}
 _GSETTINGS_CACHE_TTL_SEC = 30.0
+_GSETTINGS_THEME_CMDS: Tuple[List[str], ...] = (
+    ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+    ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
+)
+
+
+def _parse_theme_keyword(text: str) -> Optional[str]:
+    low = text.lower()
+    if "dark" in low:
+        return "dark"
+    if "light" in low:
+        return "light"
+    return None
+
+
+def _detect_kde_theme() -> Optional[str]:
+    config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    kde_cfg = os.path.join(config_home, "kdeglobals")
+    try:
+        with open(kde_cfg, "r", encoding="utf-8", errors="ignore") as kf:
+            for line in kf:
+                stripped = line.strip()
+                if stripped.startswith("ColorScheme="):
+                    detected = _parse_theme_keyword(stripped.split("=", 1)[1])
+                    if detected:
+                        return detected
+    except OSError:
+        return None
+    return None
+
+
+def _detect_gsettings_theme() -> Optional[str]:
+    session_key = (
+        os.environ.get("DISPLAY", ""),
+        os.environ.get("WAYLAND_DISPLAY", ""),
+        os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
+    )
+    if not any(session_key):
+        return None
+
+    now = time.monotonic()
+    cached = _GSETTINGS_THEME_CACHE.get(session_key)
+    if cached and (now - cached[0]) < _GSETTINGS_CACHE_TTL_SEC:
+        return cached[1] if cached[1] in ("dark", "light") else None
+
+    detected: Optional[str] = None
+    for cmd in _GSETTINGS_THEME_CMDS:
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
+            if res.returncode == 0:
+                detected = _parse_theme_keyword(res.stdout)
+                if detected:
+                    break
+        except Exception:
+            pass
+    _GSETTINGS_THEME_CACHE[session_key] = (now, detected)
+    return detected if detected in ("dark", "light") else None
 
 
 def detect_host_system_theme() -> str:
@@ -56,66 +159,24 @@ def detect_host_system_theme() -> str:
     Honors explicit light/dark env overrides, XDG_CONFIG_HOME, and guards/caches gsettings.
     """
     try:
-        gtk_theme = os.environ.get("GTK_THEME", "").strip().lower()
+        gtk_theme = _parse_theme_keyword(os.environ.get("GTK_THEME", "").strip())
         if gtk_theme:
-            if "dark" in gtk_theme:
-                return "dark"
-            if "light" in gtk_theme:
-                return "light"
+            return gtk_theme
 
         colorfgbg = os.environ.get("COLORFGBG", "").strip()
         if ";" in colorfgbg:
             bg_code = colorfgbg.rsplit(";", 1)[-1].strip()
             if bg_code.isdigit():
                 bg_num = int(bg_code)
-                return "dark" if (bg_num in (0, 8) or 0 <= bg_num <= 6) else "light"
+                return "dark" if (bg_num == 8 or 0 <= bg_num <= 6) else "light"
 
         if sys.platform.startswith("linux"):
-            config_home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
-            kde_cfg = os.path.join(config_home, "kdeglobals")
-            if os.path.isfile(kde_cfg):
-                with open(kde_cfg, "r", encoding="utf-8", errors="ignore") as kf:
-                    for line in kf:
-                        stripped = line.strip()
-                        if stripped.startswith("ColorScheme="):
-                            scheme_val = stripped.split("=", 1)[1].lower()
-                            if "dark" in scheme_val:
-                                return "dark"
-                            if "light" in scheme_val:
-                                return "light"
-
-            session_key = (
-                os.environ.get("DISPLAY", ""),
-                os.environ.get("WAYLAND_DISPLAY", ""),
-                os.environ.get("DBUS_SESSION_BUS_ADDRESS", ""),
-            )
-            if any(session_key):
-                now = time.monotonic()
-                cached = _GSETTINGS_THEME_CACHE.get(session_key)
-                if cached and (now - cached[0]) < _GSETTINGS_CACHE_TTL_SEC:
-                    if cached[1] in ("dark", "light"):
-                        return cached[1]
-                else:
-                    detected: Optional[str] = None
-                    for cmd in (
-                        ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-                        ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
-                    ):
-                        try:
-                            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
-                            if res.returncode == 0:
-                                out_low = res.stdout.lower()
-                                if "dark" in out_low:
-                                    detected = "dark"
-                                    break
-                                if "light" in out_low:
-                                    detected = "light"
-                                    break
-                        except Exception:
-                            pass
-                    _GSETTINGS_THEME_CACHE[session_key] = (now, detected)
-                    if detected in ("dark", "light"):
-                        return detected
+            kde_theme = _detect_kde_theme()
+            if kde_theme:
+                return kde_theme
+            gsettings_theme = _detect_gsettings_theme()
+            if gsettings_theme:
+                return gsettings_theme
     except Exception:
         pass
 
@@ -123,13 +184,7 @@ def detect_host_system_theme() -> str:
 
 
 def _dedup(items: List[str]) -> List[str]:
-    seen = set()
-    out = []
-    for item in items:
-        if item and item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
+    return list(dict.fromkeys(item for item in items if item))
 
 
 def _extract_problem_concept(p: Dict[str, Any]) -> Dict[str, Any]:
@@ -158,27 +213,10 @@ def _format_mrn_badge(mrn: str) -> str:
 
 
 def _clean_clinical_label(label: str, max_len: int = 24) -> str:
-    s = re.sub(r"\s*\[.*?\]|\s+in\s+(Blood|Serum|Plasma|Arterial blood).*$", "", label or "").strip()
-    replacements = [
-        ("Systolic blood pressure", "Systolic BP"),
-        ("Diastolic blood pressure", "Diastolic BP"),
-        ("Body mass index (BMI)", "Body Mass Index"),
-        ("Natriuretic peptide.B prohormone N-Terminal", "NT-proBNP"),
-        ("Troponin T.cardiac", "Cardiac Troponin T"),
-        ("Hematocrit of Blood", "Hematocrit"),
-        ("Hemoglobin A1c/Hemoglobin.total", "Hemoglobin A1c"),
-        ("Sulfonamide Antibacterial", "Sulfonamides"),
-        ("Outpatient Consultation, moderate-high complexity", "Outpatient Consult"),
-        ("Electrocardiogram, routine ECG with at least 12 leads", "12-Lead ECG"),
-        ("External electrocardiographic recording", "Ambulatory ECG"),
-        ("Computed tomography, abdomen and pelvis", "CT Abdomen/Pelvis"),
-        ("Introduction of needle or intracatheter, vein", "IV Catheterization"),
-        ("Laparoscopy, abdomen, peritoneum, and omentum", "Diagnostic Laparoscopy"),
-        ("Influenza, seasonal, injectable, preservative free", "Influenza Vaccine"),
-        ("Influenza, injectable, Madin Darby Canine Kidney", "Influenza Vaccine"),
-    ]
-    for src, dst in replacements:
-        if s.lower().startswith(src.lower()):
+    s = _CLINICAL_LABEL_STRIP_RE.sub("", label or "").strip()
+    s_low = s.lower()
+    for src, dst in _CLINICAL_LABEL_REPLACEMENTS:
+        if s_low.startswith(src):
             s = dst
             break
     if len(s) <= max_len:
@@ -190,246 +228,156 @@ def _clean_clinical_label(label: str, max_len: int = 24) -> str:
     return s[: max_len - 3].rstrip() + "..."
 
 
-def build_document_record(
-    data: Dict[str, Any],
-    raw_xml: str,
-    filename: str,
-    doc_key: Optional[str] = None,
-) -> Dict[str, Any]:
-    """
-    Compute empirical clinical dataset, provenance citations, validation ledger,
-    Section x Vocabulary heatmap counts, quantitative biomarker series,
-    deterministic entity relationship graph, and active 3D molecular structures.
-    """
-    meta = data.get("document_meta") or {}
-    patient = data.get("patient") or {}
-    summary = data.get("summary") or {}
-    sections = data.get("sections") or {}
+def _format_observation_value(val_d: Any, missing_label: str) -> str:
+    if isinstance(val_d, dict):
+        raw_val = val_d.get("value")
+        return (
+            val_d.get("formatted")
+            or val_d.get("display_name")
+            or (str(raw_val) if raw_val is not None else None)
+            or val_d.get("null_flavor")
+            or missing_label
+        )
+    if val_d is not None:
+        return str(val_d)
+    return missing_label
 
-    patient_name = (patient.get("name") or {}).get("full_name") or summary.get("patient_name") or "Unidentified Patient"
-    dob = patient.get("birth_time") or summary.get("date_of_birth") or "Unspecified"
-    gender = (patient.get("gender") or {}).get("display_name") or summary.get("gender") or "Unspecified"
-    doc_title = meta.get("title") or "Clinical Document"
-    doc_date = meta.get("effective_time") or "Unspecified"
-    doc_id_obj = meta.get("document_id") or {}
-    doc_id = doc_id_obj.get("extension") or doc_id_obj.get("root") or "Unspecified"
-    doc_type = meta.get("document_type") or {}
-    doc_loinc = doc_type.get("code") or "Unspecified"
-    doc_loinc_name = doc_type.get("display_name") or doc_title
-    template_ids = meta.get("template_ids") or []
 
-    patient_ids = patient.get("ids") or []
-    primary_mrn = "Unspecified"
-    for pid in patient_ids:
-        ext = pid.get("extension")
-        if ext:
-            primary_mrn = str(ext)
-            break
-
-    # Extract clinical section entries (supporting duplicate canonical sections stored as list[dict])
-    allergies_list = collect_section_items(sections, ("allergies",), "entries")
-    meds_list = collect_section_items(
-        sections,
-        ("medications", "discharge_medications", "medications_administered"),
-        "entries",
-    )
-    problems_list = collect_section_items(
-        sections,
-        ("problems", "discharge_diagnoses", "admission_diagnoses"),
-        "entries",
-    )
-
-    vitals_measurements: List[Dict[str, Any]] = []
-    for vitals_sec in iter_section_dicts(sections, ("vital_signs",)):
-        sec_m = list(vitals_sec.get("measurements") or [])
-        if sec_m:
-            vitals_measurements.extend(sec_m)
-        else:
-            for panel in vitals_sec.get("panels") or []:
-                vitals_measurements.extend(panel.get("measurements") or [])
-
-    labs_list: List[Dict[str, Any]] = []
-    for labs_sec in iter_section_dicts(sections, ("results",)):
-        sec_r = list(labs_sec.get("results") or [])
-        if sec_r:
-            labs_list.extend(sec_r)
-        else:
-            for panel in labs_sec.get("panels") or []:
-                labs_list.extend(panel.get("results") or [])
-
-    imm_list = collect_section_items(sections, ("immunizations",), "entries")
-    enc_list = collect_section_items(sections, ("encounters",), "entries")
-    proc_list = collect_section_items(sections, ("procedures",), "entries")
-    social_list = collect_section_items(sections, ("social_history",), "entries")
-
-    # 1. Section x Vocabulary Matrix (8 rows x 7 vocabularies)
-    heatmap_rows = [
-        "Header",
-        "Allergies",
-        "Medications",
-        "Problems",
-        "Vital Signs",
-        "Lab Results",
-        "Immunizations",
-        "Procedures & Visits",
-    ]
-    vocab_keys = ["loinc", "snomed", "rxnorm", "icd10", "cvx", "cpt", "ucum"]
+def _build_terminology_heatmap(
+    doc_type: Dict[str, Any],
+    allergies_list: List[Dict[str, Any]],
+    meds_list: List[Dict[str, Any]],
+    problems_list: List[Dict[str, Any]],
+    vitals_measurements: List[Dict[str, Any]],
+    labs_list: List[Dict[str, Any]],
+    imm_list: List[Dict[str, Any]],
+    proc_list: List[Dict[str, Any]],
+    enc_list: List[Dict[str, Any]],
+    social_list: List[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any], int, List[str]]:
     matrix_codes: Dict[str, Dict[str, List[str]]] = {
-        r: {vk: [] for vk in vocab_keys} for r in heatmap_rows
+        row: {vk: [] for vk in _VOCAB_KEYS} for row in _HEATMAP_ROWS
     }
+    null_flavor_events: List[str] = []
 
     def record_code(row_label: str, vkey: str, code_val: Optional[str], disp: Optional[str]) -> None:
         if not code_val:
             return
-        entry_str = f"{code_val} ({disp})" if disp else str(code_val)
-        matrix_codes[row_label][vkey].append(entry_str)
+        matrix_codes[row_label][vkey].append(f"{code_val} ({disp})" if disp else str(code_val))
 
-    # Header codes
     if doc_type.get("code") and doc_type.get("code") != "00000-0":
         record_code("Header", "loinc", doc_type.get("code"), doc_type.get("display_name") or "Document Type")
 
-    # Allergies codes
-    null_flavor_events: List[str] = []
-    for a in allergies_list:
-        sub = a.get("substance") or {}
+    for allergy in allergies_list:
+        sub = allergy.get("substance") or {}
         if sub.get("null_flavor"):
             null_flavor_events.append(f"Allergy substance nullFlavor={sub.get('null_flavor')}")
         sc = sub.get("code")
-        sname = sub.get("display_name") or "Substance"
-        cs = (sub.get("code_system_name") or "").upper()
         if sc:
-            if "RXNORM" in cs or (not cs and str(sc).isdigit() and len(str(sc)) <= 7):
-                record_code("Allergies", "rxnorm", sc, sname)
-            else:
-                record_code("Allergies", "snomed", sc, sname)
-        atype = a.get("allergy_type") or {}
+            cs = (sub.get("code_system_name") or "").upper()
+            vkey = "rxnorm" if ("RXNORM" in cs or (not cs and str(sc).isdigit() and len(str(sc)) <= 7)) else "snomed"
+            record_code("Allergies", vkey, sc, sub.get("display_name") or "Substance")
+
+        atype = allergy.get("allergy_type") or {}
         if atype.get("code") and atype.get("code") != "ASSERTION":
             atype_cs = (atype.get("code_system_name") or "").upper()
             atype_oid = atype.get("code_system") or ""
             if "SNOMED" in atype_cs or atype_oid == "2.16.840.1.113883.6.96" or not (atype_cs or atype_oid):
                 record_code("Allergies", "snomed", atype.get("code"), atype.get("display_name") or "Allergy Type")
-        sev_top = a.get("severity")
+
+        sev_top = allergy.get("severity")
         if isinstance(sev_top, dict) and sev_top.get("code"):
             record_code("Allergies", "snomed", sev_top.get("code"), sev_top.get("display_name") or "Severity")
-        for rx in a.get("reactions") or []:
-            rc = (rx.get("reaction") or {}).get("code")
-            rn = (rx.get("reaction") or {}).get("display_name") or "Reaction"
-            if rc:
-                record_code("Allergies", "snomed", rc, rn)
-            sev = rx.get("severity") or {}
-            if sev.get("code"):
-                record_code("Allergies", "snomed", sev.get("code"), sev.get("display_name") or "Severity")
 
-    # Medications codes
-    for m in meds_list:
-        med = m.get("medication") or {}
+        for rx in allergy.get("reactions") or []:
+            rx_obj = rx.get("reaction") or {}
+            record_code("Allergies", "snomed", rx_obj.get("code"), rx_obj.get("display_name") or "Reaction")
+            sev = rx.get("severity") or {}
+            record_code("Allergies", "snomed", sev.get("code"), sev.get("display_name") or "Severity")
+
+    for med_entry in meds_list:
+        med = med_entry.get("medication") or {}
         if med.get("null_flavor"):
             null_flavor_events.append(f"Medication code nullFlavor={med.get('null_flavor')}")
-        mc = med.get("code")
-        mname = med.get("display_name") or "Medication"
-        if mc:
-            record_code("Medications", "rxnorm", mc, mname)
-        dose = m.get("dose") or {}
+        record_code("Medications", "rxnorm", med.get("code"), med.get("display_name") or "Medication")
+
+        dose = med_entry.get("dose") or {}
         dose_val = dose.get("value")
         if dose_val is not None and (isinstance(dose_val, bool) or not isinstance(dose_val, (int, float))):
             null_flavor_events.append(f"Non-numeric doseQuantity coerced safely: '{dose.get('formatted')}'")
         if dose.get("unit"):
             record_code("Medications", "ucum", str(dose.get("unit")), "Dose Unit")
-        ind = m.get("indication") or {}
-        if ind.get("code"):
-            record_code("Medications", "snomed", ind.get("code"), ind.get("display_name") or "Indication")
 
-    # Problems codes
-    for p in problems_list:
-        prob = _extract_problem_concept(p)
-        pc = prob.get("code")
-        pname = prob.get("display_name") or "Condition"
-        if pc:
-            record_code("Problems", "snomed", pc, pname)
+        ind = med_entry.get("indication") or {}
+        record_code("Medications", "snomed", ind.get("code"), ind.get("display_name") or "Indication")
+
+    for prob_entry in problems_list:
+        prob = _extract_problem_concept(prob_entry)
+        record_code("Problems", "snomed", prob.get("code"), prob.get("display_name") or "Condition")
         for tr in prob.get("translations") or []:
-            tc = tr.get("code")
-            tname = tr.get("display_name") or "Diagnosis Crosswalk"
-            if tc:
-                record_code("Problems", "icd10", tc, tname)
+            record_code("Problems", "icd10", tr.get("code"), tr.get("display_name") or "Diagnosis Crosswalk")
 
-    # Vital Signs codes
-    for v in vitals_measurements:
-        vs = v.get("vital_sign") or {}
+    for vital in vitals_measurements:
+        vs = vital.get("vital_sign") or {}
         if not vs.get("code"):
             null_flavor_events.append("Vital sign observation missing LOINC code")
         else:
             record_code("Vital Signs", "loinc", vs.get("code"), vs.get("display_name") or "Vital Sign")
-        val_obj = v.get("value") or {}
+        val_obj = vital.get("value") or {}
         if val_obj.get("unit"):
             record_code("Vital Signs", "ucum", str(val_obj.get("unit")), "Vital Unit")
 
-    # Lab Results codes
-    for l in labs_list:
-        test = l.get("test") or {}
-        if test.get("code"):
-            record_code("Lab Results", "loinc", test.get("code"), test.get("display_name") or "Lab Assay")
-        val_obj = l.get("value")
+    for lab in labs_list:
+        test = lab.get("test") or {}
+        record_code("Lab Results", "loinc", test.get("code"), test.get("display_name") or "Lab Assay")
+        val_obj = lab.get("value")
         if not val_obj:
             null_flavor_events.append(f"Lab result '{test.get('display_name') or 'Test'}' missing <value> element")
         elif isinstance(val_obj, dict) and val_obj.get("unit"):
             record_code("Lab Results", "ucum", str(val_obj.get("unit")), "Assay Unit")
 
-    # Immunizations codes
     for imm in imm_list:
         vax = imm.get("vaccine") or imm.get("medication") or {}
-        if vax.get("code"):
-            record_code("Immunizations", "cvx", vax.get("code"), vax.get("display_name") or "Vaccine")
+        record_code("Immunizations", "cvx", vax.get("code"), vax.get("display_name") or "Vaccine")
 
-    # Procedures & Encounters codes
-    for pr in proc_list:
-        proc = pr.get("procedure") or {}
+    for proc_entry in proc_list:
+        proc = proc_entry.get("procedure") or {}
         pcode = proc.get("code")
-        pname = proc.get("display_name") or "Procedure"
-        cs = (proc.get("code_system_name") or "").upper()
         if pcode:
-            if "SNOMED" in cs:
-                record_code("Procedures & Visits", "snomed", pcode, pname)
-            else:
-                record_code("Procedures & Visits", "cpt", pcode, pname)
-        tsite = pr.get("target_site") or {}
-        if tsite.get("code"):
-            record_code("Procedures & Visits", "snomed", tsite.get("code"), tsite.get("display_name") or "Target Site")
+            cs = (proc.get("code_system_name") or "").upper()
+            vkey = "snomed" if "SNOMED" in cs else "cpt"
+            record_code("Procedures & Visits", vkey, pcode, proc.get("display_name") or "Procedure")
+        tsite = proc_entry.get("target_site") or {}
+        record_code("Procedures & Visits", "snomed", tsite.get("code"), tsite.get("display_name") or "Target Site")
 
     for enc in enc_list:
         ec = _extract_encounter_concept(enc)
-        if ec.get("code"):
-            record_code("Procedures & Visits", "cpt", ec.get("code"), ec.get("display_name") or "Encounter")
+        record_code("Procedures & Visits", "cpt", ec.get("code"), ec.get("display_name") or "Encounter")
 
-    for sh in social_list:
-        obs = sh.get("observation") or {}
-        if obs.get("code"):
-            record_code("Header", "loinc", obs.get("code"), obs.get("display_name") or "Social Observation")
-        sval = sh.get("value") or {}
-        if isinstance(sval, dict) and sval.get("code"):
+    for social in social_list:
+        obs = social.get("observation") or {}
+        record_code("Header", "loinc", obs.get("code"), obs.get("display_name") or "Social Observation")
+        sval = social.get("value") or {}
+        if isinstance(sval, dict):
             record_code("Problems", "snomed", sval.get("code"), sval.get("display_name") or "Social Finding")
 
-    # Global vocabulary list & Section x Vocabulary Heatmap Grid
-    global_vocab: Dict[str, List[str]] = {vk: [] for vk in vocab_keys}
+    global_vocab: Dict[str, List[str]] = {vk: [] for vk in _VOCAB_KEYS}
     heatmap_cells: List[List[Dict[str, Any]]] = []
-    for r_label in heatmap_rows:
+    for r_label in _HEATMAP_ROWS:
         row_cells = []
-        for vk in vocab_keys:
+        for vk in _VOCAB_KEYS:
             deduped = _dedup(matrix_codes[r_label][vk])
             global_vocab[vk].extend(deduped)
-            row_cells.append({
-                "count": len(deduped),
-                "examples": deduped[:5],
-            })
+            row_cells.append({"count": len(deduped), "examples": deduped[:5]})
         heatmap_cells.append(row_cells)
 
     code_systems_summary = []
     total_resolved_codes = 0
     for reg in VOCABULARY_REGISTRY:
-        vk = reg["key"]
-        codes = _dedup(global_vocab[vk])
+        codes = _dedup(global_vocab[reg["key"]])
         total_resolved_codes += len(codes)
         code_systems_summary.append({
-            "key": vk,
+            "key": reg["key"],
             "name": reg["name"],
             "oid": reg["oid"],
             "category": reg["category"],
@@ -439,8 +387,28 @@ def build_document_record(
             "codes": codes,
         })
 
-    # 2. Structural Validation & Conformance Records
-    has_us_realm = has_template_id(template_ids, "2.16.840.1.113883.10.20.22.1.1")
+    heatmap = {
+        "rows": list(_HEATMAP_ROWS),
+        "cols": [r["name"] for r in VOCABULARY_REGISTRY],
+        "cells": heatmap_cells,
+    }
+    return code_systems_summary, heatmap, total_resolved_codes, null_flavor_events
+
+
+def _build_validation_records(
+    template_ids: List[str],
+    doc_loinc: str,
+    doc_loinc_name: str,
+    doc_date: str,
+    patient: Dict[str, Any],
+    summary: Dict[str, Any],
+    patient_name: str,
+    dob: str,
+    gender: str,
+    section_count: int,
+    null_flavor_events: List[str],
+) -> Tuple[List[Dict[str, str]], int, int, str]:
+    has_us_realm = has_template_id(template_ids, _US_REALM_HEADER_OID)
     valid_doc_code = bool(doc_loinc and doc_loinc not in ("Unspecified", "00000-0"))
     valid_eff_time = _is_iso_date_or_ts(doc_date)
     valid_dob = _is_iso_date_or_ts(dob)
@@ -449,7 +417,7 @@ def build_document_record(
     validation_records = [
         {
             "check": "US Realm Header Template",
-            "xpath": "/ClinicalDocument/templateId[@root='2.16.840.1.113883.10.20.22.1.1']",
+            "xpath": f"/ClinicalDocument/templateId[@root='{_US_REALM_HEADER_OID}']",
             "status": "PASS" if has_us_realm else "WARN",
             "detail": (
                 f"Verified ({', '.join(template_ids[:2])})"
@@ -478,10 +446,10 @@ def build_document_record(
         {
             "check": "NullFlavor & Coercion Guards",
             "xpath": "//structuredBody/component/section/entry",
-            "status": "PASS" if len(null_flavor_events) == 0 else "WARN",
+            "status": "PASS" if not null_flavor_events else "WARN",
             "detail": (
-                f"0 nullFlavor exceptions across {len(sections)} sections"
-                if len(null_flavor_events) == 0
+                f"0 nullFlavor exceptions across {section_count} sections"
+                if not null_flavor_events
                 else f"{len(null_flavor_events)} fallback(s): {'; '.join(null_flavor_events[:2])}"
             ),
         },
@@ -489,9 +457,22 @@ def build_document_record(
 
     warn_count = sum(1 for r in validation_records if r["status"] == "WARN")
     crit_count = sum(1 for r in validation_records if r["status"] == "CRITICAL")
-    overall_conformance = "CRITICAL" if crit_count > 0 else ("WARN" if warn_count > 0 else "PASS")
+    if crit_count > 0:
+        overall = "CRITICAL"
+    elif warn_count > 0:
+        overall = "WARN"
+    else:
+        overall = "PASS"
+    return validation_records, warn_count, crit_count, overall
 
-    # 3. Provenance Citations
+
+def _build_provenance_records(
+    meta: Dict[str, Any],
+    doc_title: str,
+    doc_id_obj: Dict[str, Any],
+    doc_id: str,
+    doc_date: str,
+) -> List[Dict[str, str]]:
     provenance_records: List[Dict[str, str]] = [
         {
             "role": "Document Instance",
@@ -502,16 +483,15 @@ def build_document_record(
         }
     ]
     for idx, auth in enumerate(meta.get("authors") or []):
-        person_name = ((auth.get("person") or {}).get("full_name")) or "Assigned Author"
-        org_name = ((auth.get("organization") or {}).get("name")) or ""
-        npi = "Unspecified"
-        for aid in auth.get("ids") or []:
-            if aid.get("extension"):
-                npi = f"NPI {aid.get('extension')}"
-                break
+        person_name = (auth.get("person") or {}).get("full_name") or "Assigned Author"
+        org_name = (auth.get("organization") or {}).get("name") or ""
+        npi = next(
+            (f"NPI {aid['extension']}" for aid in (auth.get("ids") or []) if aid.get("extension")),
+            "Unspecified",
+        )
         provenance_records.append({
             "role": f"Author #{idx + 1}",
-            "actor": f"{person_name}" + (f" ({org_name})" if org_name else ""),
+            "actor": f"{person_name} ({org_name})" if org_name else person_name,
             "identifier": npi,
             "timestamp": auth.get("time") or doc_date,
             "xpath": f"ClinicalDocument/author[{idx + 1}]/assignedAuthor",
@@ -519,7 +499,8 @@ def build_document_record(
 
     cust = meta.get("custodian") or {}
     if cust.get("name"):
-        cust_id = ((cust.get("ids") or [{}])[0]).get("root") or "Custodian OID"
+        cust_ids = cust.get("ids") or []
+        cust_id = (cust_ids[0].get("root") if cust_ids else None) or "Custodian OID"
         provenance_records.append({
             "role": "Legal Custodian",
             "actor": cust.get("name", ""),
@@ -532,7 +513,12 @@ def build_document_record(
     if enc_hdr.get("location_name") or enc_hdr.get("code"):
         enc_eff = enc_hdr.get("effective_time")
         enc_time = (enc_eff.get("low") if isinstance(enc_eff, dict) else enc_eff) or doc_date
-        enc_ext = ((enc_hdr.get("ids") or [{}])[0]).get("extension") or (enc_hdr.get("code") or {}).get("code") or "ENC"
+        enc_ids = enc_hdr.get("ids") or []
+        enc_ext = (
+            (enc_ids[0].get("extension") if enc_ids else None)
+            or (enc_hdr.get("code") or {}).get("code")
+            or "ENC"
+        )
         provenance_records.append({
             "role": "Encompassing Encounter",
             "actor": enc_hdr.get("location_name") or (enc_hdr.get("code") or {}).get("display_name") or "Clinical Facility",
@@ -540,8 +526,14 @@ def build_document_record(
             "timestamp": enc_time,
             "xpath": "ClinicalDocument/componentOf/encompassingEncounter",
         })
+    return provenance_records
 
-    # 4. Quantitative Biomarkers & Vital Signs Plot Data
+
+def _build_quantitative_metrics(
+    vitals_measurements: List[Dict[str, Any]],
+    labs_list: List[Dict[str, Any]],
+    doc_date: str,
+) -> List[Dict[str, Any]]:
     quantitative_metrics: List[Dict[str, Any]] = []
 
     def add_quant_item(
@@ -578,8 +570,7 @@ def build_document_record(
             ref_low, ref_high = lo, hi
 
         interp_code = ((interp_obj or {}).get("code") or "").upper() if isinstance(interp_obj, dict) else ""
-        state = "nominal"
-        if interp_code in ("H", "HH", "L", "LL", "A", "AA"):
+        if interp_code in _ABNORMAL_INTERP_CODES:
             state = "critical"
         elif ref_high is not None and num_v > ref_high:
             state = "critical" if num_v > ref_high * 1.08 else "warning"
@@ -587,16 +578,16 @@ def build_document_record(
             state = "critical" if num_v < ref_low * 0.92 else "warning"
         elif ref_high is not None:
             state = "passing"
+        else:
+            state = "nominal"
 
         # Normalized ratio vs upper reference bound (100% = upper reference limit)
         norm_pct = 72.0
         if ref_high and ref_high > 0:
             norm_pct = round(min(165.0, max(12.0, (num_v / ref_high) * 100.0)), 1)
 
-        short_label = _clean_clinical_label(label, max_len=24)
-
         quantitative_metrics.append({
-            "label": short_label,
+            "label": _clean_clinical_label(label, max_len=24),
             "full_label": label,
             "code": code or "UNSPEC",
             "domain": domain,
@@ -609,50 +600,78 @@ def build_document_record(
             "date": date_str or doc_date,
         })
 
-    for v in vitals_measurements:
-        vs = v.get("vital_sign") or {}
-        vname = vs.get("display_name") or "Vital Sign (Uncoded)"
+    for vital in vitals_measurements:
+        vs = vital.get("vital_sign") or {}
         vcode = vs.get("code") or ""
         # Skip raw height/weight if many vitals exist so physiological ratios remain comparable, unless sparse
         if vcode in ("8302-2", "29463-7") and len(vitals_measurements) > 5:
             continue
-        add_quant_item(vname, vcode, v.get("value"), v.get("interpretation"), v.get("reference_range"), v.get("date"), "Vital")
+        add_quant_item(
+            vs.get("display_name") or "Vital Sign (Uncoded)",
+            vcode,
+            vital.get("value"),
+            vital.get("interpretation"),
+            vital.get("reference_range"),
+            vital.get("date"),
+            "Vital",
+        )
 
-    for l in labs_list:
-        test = l.get("test") or {}
-        tname = test.get("display_name") or "Lab Assay"
-        tcode = test.get("code") or ""
-        add_quant_item(tname, tcode, l.get("value"), l.get("interpretation"), l.get("reference_range"), l.get("date"), "Lab")
+    for lab in labs_list:
+        test = lab.get("test") or {}
+        add_quant_item(
+            test.get("display_name") or "Lab Assay",
+            test.get("code") or "",
+            lab.get("value"),
+            lab.get("interpretation"),
+            lab.get("reference_range"),
+            lab.get("date"),
+            "Lab",
+        )
+    return quantitative_metrics
 
-    # 5. Deterministic Clinical Relationship Graph (Nodes & Edges)
-    nodes: List[Dict[str, Any]] = []
-    edges: List[Dict[str, Any]] = []
 
-    nodes.append({
+def _build_relationship_graph(
+    patient_name: str,
+    primary_mrn: str,
+    dob: str,
+    gender: str,
+    filename: str,
+    doc_date: str,
+    problems_list: List[Dict[str, Any]],
+    meds_list: List[Dict[str, Any]],
+    allergies_list: List[Dict[str, Any]],
+    vitals_measurements: List[Dict[str, Any]],
+    labs_list: List[Dict[str, Any]],
+    proc_list: List[Dict[str, Any]],
+    imm_list: List[Dict[str, Any]],
+    enc_list: List[Dict[str, Any]],
+) -> Dict[str, List[Dict[str, Any]]]:
+    nodes: List[Dict[str, Any]] = [{
         "id": "patient_root",
         "label": patient_name,
         "sublabel": _format_mrn_badge(primary_mrn),
         "category": "patient",
         "state": "nominal",
-        "color": "#0D9488",
+        "color": _COLOR_TEAL,
         "ring": 0,
+        "x": 0.0,
+        "y": 0.0,
         "detail": f"{patient_name} | DOB: {dob} | Sex: {gender} | Source: {filename}",
-    })
+    }]
+    edges: List[Dict[str, Any]] = []
 
-    domain_defs = [
-        ("hub_problems", "Problems", problems_list, "#4F46E5"),
-        ("hub_meds", "Medications", meds_list, "#0D9488"),
-        ("hub_allergies", "Allergies", allergies_list, "#E11D48" if allergies_list else "#0D9488"),
-        ("hub_vitals_labs", "Vitals & Labs", vitals_measurements + labs_list, "#059669"),
-        ("hub_procs_imm", "Procedures & Vaccines", proc_list + imm_list + enc_list, "#4F46E5"),
-    ]
-    active_hubs = [(hid, hlabel, hitems, hcol) for (hid, hlabel, hitems, hcol) in domain_defs if len(hitems) > 0]
+    domain_defs = (
+        ("hub_problems", "Problems", problems_list, _COLOR_INDIGO),
+        ("hub_meds", "Medications", meds_list, _COLOR_TEAL),
+        ("hub_allergies", "Allergies", allergies_list, _COLOR_CRIMSON),
+        ("hub_vitals_labs", "Vitals & Labs", vitals_measurements + labs_list, _COLOR_EMERALD),
+        ("hub_procs_imm", "Procedures & Vaccines", proc_list + imm_list + enc_list, _COLOR_INDIGO),
+    )
+    active_hubs = [(hid, hlabel, hitems, hcol) for (hid, hlabel, hitems, hcol) in domain_defs if hitems]
 
     problem_node_by_code: Dict[str, str] = {}
     for h_idx, (hid, hlabel, hitems, hcol) in enumerate(active_hubs):
         angle = (2.0 * math.pi * h_idx / max(1, len(active_hubs))) - (math.pi / 2.0)
-        hx = round(155.0 * math.cos(angle), 1)
-        hy = round(130.0 * math.sin(angle), 1)
         nodes.append({
             "id": hid,
             "label": hlabel,
@@ -661,8 +680,8 @@ def build_document_record(
             "state": "nominal",
             "color": hcol,
             "ring": 1,
-            "x": hx,
-            "y": hy,
+            "x": round(155.0 * math.cos(angle), 1),
+            "y": round(130.0 * math.sin(angle), 1),
             "detail": f"{hlabel} ({len(hitems)} structured entries)",
         })
         edges.append({"source": "patient_root", "target": hid, "color": hcol, "kind": "HAS_SECTION"})
@@ -676,219 +695,260 @@ def build_document_record(
             cx = round(295.0 * math.cos(c_angle), 1)
             cy = round(242.0 * math.sin(c_angle), 1)
             nid = f"{hid}_{c_idx}"
+            _append_graph_leaf(
+                hid, nid, cx, cy, item, doc_date, problem_node_by_code, nodes, edges
+            )
 
-            if hid == "hub_problems":
-                prob = _extract_problem_concept(item)
-                lbl = prob.get("display_name") or "Condition"
-                pcode = prob.get("code") or "Uncoded"
-                trs = prob.get("translations") or []
-                icd = trs[0].get("code") if trs else None
-                col = "#4F46E5"
-                if prob.get("code"):
-                    problem_node_by_code[str(prob["code"])] = nid
-                nodes.append({
-                    "id": nid,
-                    "label": _clean_clinical_label(lbl, max_len=24),
-                    "sublabel": f"ICD-10 {icd}" if icd else f"SNOMED {pcode}",
-                    "category": "problem",
-                    "state": "specialized",
-                    "color": col,
-                    "ring": 2,
-                    "x": cx,
-                    "y": cy,
-                    "detail": f"Condition: {lbl} | SNOMED: {pcode}" + (f" | ICD-10-CM: {icd}" if icd else ""),
-                })
-                edges.append({"source": hid, "target": nid, "color": col, "kind": "DIAGNOSIS"})
+    return {"nodes": nodes, "edges": edges}
 
-            elif hid == "hub_meds":
-                med = item.get("medication") or {}
-                nf = med.get("null_flavor")
-                lbl = med.get("display_name") or (f"Uncoded ({nf})" if nf else "Medication Entry")
-                mcode = med.get("code") or nf or "N/A"
-                dose_fmt = (item.get("dose") or {}).get("formatted") or ""
-                col = "#D97706" if nf else "#0D9488"
-                nodes.append({
-                    "id": nid,
-                    "label": lbl.split(" ")[0][:20] if not nf else _clean_clinical_label(lbl, max_len=22),
-                    "sublabel": f"RxNorm {mcode}" if med.get("code") else f"nullFlavor {mcode}",
-                    "category": "medication",
-                    "state": "warning" if nf else "nominal",
-                    "color": col,
-                    "ring": 2,
-                    "x": cx,
-                    "y": cy,
-                    "detail": f"Medication: {lbl} | Dose: {dose_fmt or 'Unspecified'} | Code: {mcode}",
-                })
-                edges.append({"source": hid, "target": nid, "color": col, "kind": "PRESCRIBED"})
-                ind_code = str((item.get("indication") or {}).get("code") or "")
-                if ind_code and ind_code in problem_node_by_code:
-                    edges.append({
-                        "source": nid,
-                        "target": problem_node_by_code[ind_code],
-                        "color": "#059669",
-                        "kind": "INDICATED_FOR",
-                    })
 
-            elif hid == "hub_allergies":
-                sub = item.get("substance") or {}
-                nf = sub.get("null_flavor")
-                lbl = sub.get("display_name") or (f"nullFlavor {nf}" if nf else "Allergen")
-                rxs = item.get("reactions") or []
-                sev_txt = ""
-                rx_txt = ""
-                if rxs:
-                    rx_txt = ((rxs[0].get("reaction") or {}).get("display_name")) or ""
-                    sev_txt = ((rxs[0].get("severity") or {}).get("display_name")) or ""
-                col = "#E11D48" if "severe" in sev_txt.lower() or "anaphylaxis" in rx_txt.lower() else (
-                    "#D97706" if ("moderate" in sev_txt.lower() or nf) else "#0D9488"
-                )
-                nodes.append({
-                    "id": nid,
-                    "label": _clean_clinical_label(lbl, max_len=22),
-                    "sublabel": sev_txt or rx_txt or "Active Alert",
-                    "category": "allergy",
-                    "state": "critical" if col == "#E11D48" else "warning",
-                    "color": col,
-                    "ring": 2,
-                    "x": cx,
-                    "y": cy,
-                    "detail": f"Allergen: {lbl} | Reaction: {rx_txt or 'N/A'} | Severity: {sev_txt or 'Unspecified'}",
-                })
-                edges.append({"source": hid, "target": nid, "color": col, "kind": "INTOLERANCE"})
+def _append_graph_leaf(
+    hid: str,
+    nid: str,
+    cx: float,
+    cy: float,
+    item: Dict[str, Any],
+    doc_date: str,
+    problem_node_by_code: Dict[str, str],
+    nodes: List[Dict[str, Any]],
+    edges: List[Dict[str, Any]],
+) -> None:
+    if hid == "hub_problems":
+        prob = _extract_problem_concept(item)
+        lbl = prob.get("display_name") or "Condition"
+        pcode = prob.get("code") or "Uncoded"
+        trs = prob.get("translations") or []
+        icd = trs[0].get("code") if trs else None
+        if prob.get("code"):
+            problem_node_by_code[str(prob["code"])] = nid
+        nodes.append({
+            "id": nid,
+            "label": _clean_clinical_label(lbl, max_len=24),
+            "sublabel": f"ICD-10 {icd}" if icd else f"SNOMED {pcode}",
+            "category": "problem",
+            "state": "specialized",
+            "color": _COLOR_INDIGO,
+            "ring": 2,
+            "x": cx,
+            "y": cy,
+            "detail": f"Condition: {lbl} | SNOMED: {pcode}" + (f" | ICD-10-CM: {icd}" if icd else ""),
+        })
+        edges.append({"source": hid, "target": nid, "color": _COLOR_INDIGO, "kind": "DIAGNOSIS"})
+        return
 
-            elif hid == "hub_vitals_labs":
-                # Prefer abnormal labs first if present in hitems
-                is_lab = "test" in item
-                concept = (item.get("test") if is_lab else item.get("vital_sign")) or {}
-                lbl = concept.get("display_name") or ("Lab Result" if is_lab else "Vital Sign")
-                val_d = item.get("value") or {}
-                if isinstance(val_d, dict):
-                    raw_val = val_d.get("value")
-                    v_fmt = (
-                        val_d.get("formatted")
-                        or val_d.get("display_name")
-                        or (str(raw_val) if raw_val is not None else None)
-                        or val_d.get("null_flavor")
-                    )
-                else:
-                    v_fmt = "Missing Value"
-                interp = ((item.get("interpretation") or {}).get("code") or "").upper()
-                col = "#E11D48" if interp in ("H", "HH", "L", "LL", "A") else (
-                    "#D97706" if not val_d else "#059669"
-                )
-                nodes.append({
-                    "id": nid,
-                    "label": _clean_clinical_label(lbl, max_len=22),
-                    "sublabel": v_fmt or "null value",
-                    "category": "observation",
-                    "state": "critical" if col == "#E11D48" else ("warning" if col == "#D97706" else "passing"),
-                    "color": col,
-                    "ring": 2,
-                    "x": cx,
-                    "y": cy,
-                    "detail": f"{lbl} ({concept.get('code') or 'Uncoded'}): {v_fmt or 'No value'} [{interp or 'Nominal'}]",
-                })
-                edges.append({"source": hid, "target": nid, "color": col, "kind": "OBSERVED"})
+    if hid == "hub_meds":
+        med = item.get("medication") or {}
+        nf = med.get("null_flavor")
+        lbl = med.get("display_name") or (f"Uncoded ({nf})" if nf else "Medication Entry")
+        mcode = med.get("code") or nf or "N/A"
+        dose_fmt = (item.get("dose") or {}).get("formatted") or ""
+        state = "warning" if nf else "nominal"
+        col = _COLOR_AMBER if nf else _COLOR_TEAL
+        nodes.append({
+            "id": nid,
+            "label": lbl.split(" ")[0][:20] if not nf else _clean_clinical_label(lbl, max_len=22),
+            "sublabel": f"RxNorm {mcode}" if med.get("code") else f"nullFlavor {mcode}",
+            "category": "medication",
+            "state": state,
+            "color": col,
+            "ring": 2,
+            "x": cx,
+            "y": cy,
+            "detail": f"Medication: {lbl} | Dose: {dose_fmt or 'Unspecified'} | Code: {mcode}",
+        })
+        edges.append({"source": hid, "target": nid, "color": col, "kind": "PRESCRIBED"})
+        ind_code = str((item.get("indication") or {}).get("code") or "")
+        if ind_code and ind_code in problem_node_by_code:
+            edges.append({
+                "source": nid,
+                "target": problem_node_by_code[ind_code],
+                "color": _COLOR_EMERALD,
+                "kind": "INDICATED_FOR",
+            })
+        return
 
-            elif hid == "hub_procs_imm":
-                concept = (
-                    item.get("procedure")
-                    or item.get("vaccine")
-                    or item.get("medication")
-                    or _extract_encounter_concept(item)
-                )
-                lbl = concept.get("display_name") or "Clinical Visit"
-                ccode = concept.get("code") or "-"
-                csys = concept.get("code_system_name") or "CPT"
-                col = "#059669" if "vaccine" in item else "#4F46E5"
-                nodes.append({
-                    "id": nid,
-                    "label": _clean_clinical_label(lbl, max_len=22),
-                    "sublabel": f"{csys} {ccode}",
-                    "category": "procedure",
-                    "state": "passing",
-                    "color": col,
-                    "ring": 2,
-                    "x": cx,
-                    "y": cy,
-                    "detail": f"{lbl} | {csys}: {ccode} | Date: {item.get('date') or doc_date}",
-                })
-                edges.append({"source": hid, "target": nid, "color": col, "kind": "PERFORMED"})
+    if hid == "hub_allergies":
+        sub = item.get("substance") or {}
+        nf = sub.get("null_flavor")
+        lbl = sub.get("display_name") or (f"nullFlavor {nf}" if nf else "Allergen")
+        rxs = item.get("reactions") or []
+        rx_txt = ((rxs[0].get("reaction") or {}).get("display_name") or "") if rxs else ""
+        sev_txt = ((rxs[0].get("severity") or {}).get("display_name") or "") if rxs else ""
+        if "severe" in sev_txt.lower() or "anaphylaxis" in rx_txt.lower():
+            state, col = "critical", _COLOR_CRIMSON
+        elif "moderate" in sev_txt.lower() or nf:
+            state, col = "warning", _COLOR_AMBER
+        else:
+            state, col = "warning", _COLOR_TEAL
+        nodes.append({
+            "id": nid,
+            "label": _clean_clinical_label(lbl, max_len=22),
+            "sublabel": sev_txt or rx_txt or "Active Alert",
+            "category": "allergy",
+            "state": state,
+            "color": col,
+            "ring": 2,
+            "x": cx,
+            "y": cy,
+            "detail": f"Allergen: {lbl} | Reaction: {rx_txt or 'N/A'} | Severity: {sev_txt or 'Unspecified'}",
+        })
+        edges.append({"source": hid, "target": nid, "color": col, "kind": "INTOLERANCE"})
+        return
 
-    # Position root node at center (0, 0)
-    nodes[0]["x"] = 0.0
-    nodes[0]["y"] = 0.0
+    if hid == "hub_vitals_labs":
+        is_lab = "test" in item
+        concept = (item.get("test") if is_lab else item.get("vital_sign")) or {}
+        lbl = concept.get("display_name") or ("Lab Result" if is_lab else "Vital Sign")
+        val_d = item.get("value") or {}
+        v_fmt = _format_observation_value(val_d, "null value") if isinstance(val_d, dict) else "Missing Value"
+        interp = ((item.get("interpretation") or {}).get("code") or "").upper()
+        if interp in _ABNORMAL_INTERP_CODES:
+            state, col = "critical", _COLOR_CRIMSON
+        elif not val_d:
+            state, col = "warning", _COLOR_AMBER
+        else:
+            state, col = "passing", _COLOR_EMERALD
+        nodes.append({
+            "id": nid,
+            "label": _clean_clinical_label(lbl, max_len=22),
+            "sublabel": v_fmt,
+            "category": "observation",
+            "state": state,
+            "color": col,
+            "ring": 2,
+            "x": cx,
+            "y": cy,
+            "detail": f"{lbl} ({concept.get('code') or 'Uncoded'}): {v_fmt if v_fmt != 'null value' else 'No value'} [{interp or 'Nominal'}]",
+        })
+        edges.append({"source": hid, "target": nid, "color": col, "kind": "OBSERVED"})
+        return
 
-    # 6. Active 3D Pharmacotherapy & Structural Molecules for this Document
-    rx_alias = {"259255": "617314"}  # Atorvastatin RxNorm variant -> canonical Atorvastatin 3D structure
-    matched_mol_ids: List[str] = []
-    for m in meds_list:
-        c = str(((m.get("medication") or {}).get("code")) or "")
-        mapped = rx_alias.get(c, c)
-        if mapped in MOLECULAR_LIBRARY and mapped not in matched_mol_ids:
-            matched_mol_ids.append(mapped)
-    for a in allergies_list:
-        c = str(((a.get("substance") or {}).get("code")) or "")
-        mapped = rx_alias.get(c, c)
-        if mapped in MOLECULAR_LIBRARY and mapped not in matched_mol_ids:
-            matched_mol_ids.append(mapped)
-    if "ccda_schema_topology" not in matched_mol_ids:
-        matched_mol_ids.append("ccda_schema_topology")
+    if hid == "hub_procs_imm":
+        concept = (
+            item.get("procedure")
+            or item.get("vaccine")
+            or item.get("medication")
+            or _extract_encounter_concept(item)
+        )
+        lbl = concept.get("display_name") or "Clinical Visit"
+        ccode = concept.get("code") or "-"
+        csys = concept.get("code_system_name") or "CPT"
+        col = _COLOR_EMERALD if "vaccine" in item else _COLOR_INDIGO
+        nodes.append({
+            "id": nid,
+            "label": _clean_clinical_label(lbl, max_len=22),
+            "sublabel": f"{csys} {ccode}",
+            "category": "procedure",
+            "state": "passing",
+            "color": col,
+            "ring": 2,
+            "x": cx,
+            "y": cy,
+            "detail": f"{lbl} | {csys}: {ccode} | Date: {item.get('date') or doc_date}",
+        })
+        edges.append({"source": hid, "target": nid, "color": col, "kind": "PERFORMED"})
 
-    # 7. Structured Clinical Records Tables
+
+def _match_active_molecules(
+    meds_list: List[Dict[str, Any]],
+    allergies_list: List[Dict[str, Any]],
+) -> List[str]:
+    matched: List[str] = []
+    concepts = [
+        (m.get("medication") or {}) for m in meds_list
+    ] + [
+        (a.get("substance") or {}) for a in allergies_list
+    ]
+    for concept in concepts:
+        code = str(concept.get("code") or "")
+        mapped = _RX_MOL_ALIAS.get(code, code)
+        if mapped in MOLECULAR_LIBRARY and mapped not in matched:
+            matched.append(mapped)
+    if "ccda_schema_topology" not in matched:
+        matched.append("ccda_schema_topology")
+    return matched
+
+
+def _build_clinical_tables(
+    meds_list: List[Dict[str, Any]],
+    allergies_list: List[Dict[str, Any]],
+    problems_list: List[Dict[str, Any]],
+    quantitative_metrics: List[Dict[str, Any]],
+    labs_list: List[Dict[str, Any]],
+    proc_list: List[Dict[str, Any]],
+    imm_list: List[Dict[str, Any]],
+    enc_list: List[Dict[str, Any]],
+    doc_date: str,
+) -> Dict[str, List[Dict[str, Any]]]:
     meds_rows = []
-    for m in meds_list:
-        med = m.get("medication") or {}
+    for med_entry in meds_list:
+        med = med_entry.get("medication") or {}
         nf = med.get("null_flavor")
         meds_rows.append({
             "name": med.get("display_name") or (f"Uncoded Medication (nullFlavor={nf})" if nf else "Unspecified Entry"),
             "code": med.get("code") or nf or "-",
             "system": med.get("code_system_name") or ("HL7 NullFlavor" if nf else "-"),
-            "dose": (m.get("dose") or {}).get("formatted") or "-",
-            "route": (m.get("route") or {}).get("display_name") or "-",
-            "schedule": ((m.get("schedule") or {}).get("period") or {}).get("human_readable") or "-",
-            "status": m.get("status") or "unknown",
+            "dose": (med_entry.get("dose") or {}).get("formatted") or "-",
+            "route": (med_entry.get("route") or {}).get("display_name") or "-",
+            "schedule": ((med_entry.get("schedule") or {}).get("period") or {}).get("human_readable") or "-",
+            "status": med_entry.get("status") or "unknown",
             "state": "warning" if (nf or not med.get("code")) else "passing",
         })
 
     allergy_rows = []
-    for a in allergies_list:
-        sub = a.get("substance") or {}
+    for allergy in allergies_list:
+        sub = allergy.get("substance") or {}
         nf = sub.get("null_flavor")
-        rxs = a.get("reactions") or []
-        rx_names = [((r.get("reaction") or {}).get("display_name") or "") for r in rxs if (r.get("reaction") or {}).get("display_name")]
-        sev_names = [((r.get("severity") or {}).get("display_name") or "") for r in rxs if (r.get("severity") or {}).get("display_name")]
-        if not sev_names and isinstance(a.get("severity"), dict) and a["severity"].get("display_name"):
-            sev_names.append(a["severity"]["display_name"])
+        rxs = allergy.get("reactions") or []
+        rx_names = [
+            (r.get("reaction") or {}).get("display_name")
+            for r in rxs
+            if (r.get("reaction") or {}).get("display_name")
+        ]
+        sev_names = [
+            (r.get("severity") or {}).get("display_name")
+            for r in rxs
+            if (r.get("severity") or {}).get("display_name")
+        ]
+        top_sev = allergy.get("severity")
+        if not sev_names and isinstance(top_sev, dict) and top_sev.get("display_name"):
+            sev_names.append(top_sev["display_name"])
         sev_joined = ", ".join(sev_names) or "Unspecified"
-        st = "critical" if ("severe" in sev_joined.lower() or any("anaphylaxis" in x.lower() for x in rx_names)) else (
-            "warning" if ("moderate" in sev_joined.lower() or nf) else "nominal"
-        )
+        if "severe" in sev_joined.lower() or any("anaphylaxis" in name.lower() for name in rx_names):
+            allergy_state = "critical"
+        elif "moderate" in sev_joined.lower() or nf:
+            allergy_state = "warning"
+        else:
+            allergy_state = "nominal"
+        eff_time = allergy.get("effective_time")
         allergy_rows.append({
             "substance": sub.get("display_name") or (f"NullFlavor ({nf})" if nf else "Unspecified"),
             "code": sub.get("code") or nf or "-",
             "system": sub.get("code_system_name") or ("NullFlavor" if nf else "-"),
             "reaction": ", ".join(rx_names) or "-",
             "severity": sev_joined,
-            "onset": (a.get("effective_time") or {}).get("low") if isinstance(a.get("effective_time"), dict) else "-",
-            "status": a.get("status") or "active",
-            "state": st,
+            "onset": eff_time.get("low") if isinstance(eff_time, dict) else "-",
+            "status": allergy.get("status") or "active",
+            "state": allergy_state,
         })
 
     problem_rows = []
-    for p in problems_list:
-        prob = _extract_problem_concept(p)
-        trs = prob.get("translations") or []
-        icd_codes = [f"{t.get('code')} ({t.get('code_system_name') or 'ICD-10'})" for t in trs if t.get("code")]
-        eff = p.get("effective_time") or p.get("date")
+    for prob_entry in problems_list:
+        prob = _extract_problem_concept(prob_entry)
+        icd_codes = [
+            f"{t.get('code')} ({t.get('code_system_name') or 'ICD-10'})"
+            for t in (prob.get("translations") or [])
+            if t.get("code")
+        ]
+        eff = prob_entry.get("effective_time") or prob_entry.get("date")
         onset = eff.get("low") if isinstance(eff, dict) else (str(eff) if eff else "-")
         problem_rows.append({
             "condition": prob.get("display_name") or "Condition",
             "snomed": prob.get("code") or "-",
             "crosswalk": ", ".join(icd_codes) or "-",
             "onset": onset or "-",
-            "status": p.get("status") or "active",
-            "state": "passing" if (p.get("status") or "").lower() in ("active", "completed", "resolved") else "nominal",
+            "status": prob_entry.get("status") or "active",
+            "state": "passing" if (prob_entry.get("status") or "").lower() in ("active", "completed", "resolved") else "nominal",
         })
 
     obs_rows = []
@@ -907,62 +967,58 @@ def build_document_record(
             "date": qm["date"],
             "state": qm["state"],
         })
+
     # Also surface qualitative/boolean/missing-value labs so non-numeric and sample_4 anomalies are explicitly visible
-    for l in labs_list:
-        val_d = l.get("value")
+    for lab in labs_list:
+        val_d = lab.get("value")
         raw_val = val_d.get("value") if isinstance(val_d, dict) else None
-        is_numeric = isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool)
-        if not is_numeric:
-            t = l.get("test") or {}
-            if isinstance(val_d, dict):
-                v_raw = (
-                    val_d.get("formatted")
-                    or val_d.get("display_name")
-                    or (str(raw_val) if raw_val is not None else None)
-                    or val_d.get("null_flavor")
-                    or "MISSING <value>"
-                )
-            else:
-                v_raw = str(val_d) if val_d is not None else "MISSING <value>"
-            obs_rows.append({
-                "domain": "Lab",
-                "name": t.get("display_name") or "Laboratory Observation",
-                "loinc": t.get("code") or "-",
-                "value": str(v_raw),
-                "range": "-",
-                "date": l.get("date") or doc_date,
-                "state": "warning" if v_raw == "MISSING <value>" else "nominal",
-            })
+        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+            continue
+        test = lab.get("test") or {}
+        v_raw = _format_observation_value(val_d, "MISSING <value>")
+        obs_rows.append({
+            "domain": "Lab",
+            "name": test.get("display_name") or "Laboratory Observation",
+            "loinc": test.get("code") or "-",
+            "value": str(v_raw),
+            "range": "-",
+            "date": lab.get("date") or doc_date,
+            "state": "warning" if v_raw == "MISSING <value>" else "nominal",
+        })
 
     proc_imm_rows = []
-    for pr in proc_list:
-        pc = pr.get("procedure") or {}
+    for proc_entry in proc_list:
+        pc = proc_entry.get("procedure") or {}
         proc_imm_rows.append({
             "kind": "Procedure",
             "name": pc.get("display_name") or "Procedure",
             "code": f"{pc.get('code_system_name') or 'CPT'} {pc.get('code') or ''}".strip(),
-            "detail": ((pr.get("target_site") or {}).get("display_name")) or "Surgical / Diagnostic",
-            "date": pr.get("date") or "-",
+            "detail": (proc_entry.get("target_site") or {}).get("display_name") or "Surgical / Diagnostic",
+            "date": proc_entry.get("date") or "-",
             "state": "passing",
         })
-    for im in imm_list:
-        vx = im.get("vaccine") or im.get("medication") or {}
+    for imm in imm_list:
+        vx = imm.get("vaccine") or imm.get("medication") or {}
         proc_imm_rows.append({
             "kind": "Immunization",
             "name": vx.get("display_name") or "Vaccine",
             "code": f"CVX {vx.get('code') or ''}".strip(),
-            "detail": f"Lot: {im.get('lot_number') or '-'}",
-            "date": im.get("date") or im.get("administration_date") or "-",
+            "detail": f"Lot: {imm.get('lot_number') or '-'}",
+            "date": imm.get("date") or imm.get("administration_date") or "-",
             "state": "passing",
         })
-    for en in enc_list:
-        ec = _extract_encounter_concept(en)
-        eff = en.get("effective_time") or en.get("date")
+    for enc in enc_list:
+        ec = _extract_encounter_concept(enc)
+        eff = enc.get("effective_time") or enc.get("date")
         edate = eff.get("low") if isinstance(eff, dict) else (str(eff) if eff else "-")
-        perf_list = en.get("performers") or []
-        loc_detail = (en.get("locations") or [{}])[0].get("name") if en.get("locations") else (
-            perf_list[0].get("name") if perf_list else "Clinical Visit"
-        )
+        locations = enc.get("locations") or []
+        performers = enc.get("performers") or []
+        if locations:
+            loc_detail = locations[0].get("name")
+        elif performers:
+            loc_detail = performers[0].get("name")
+        else:
+            loc_detail = "Clinical Visit"
         proc_imm_rows.append({
             "kind": "Encounter",
             "name": ec.get("display_name") or "Clinical Visit",
@@ -972,7 +1028,113 @@ def build_document_record(
             "state": "nominal",
         })
 
-    compact_parsed = {k: v for k, v in data.items() if k != "all_sections"}
+    return {
+        "medications": meds_rows,
+        "allergies": allergy_rows,
+        "problems": problem_rows,
+        "observations": obs_rows,
+        "activities": proc_imm_rows,
+    }
+
+
+def build_document_record(
+    data: Dict[str, Any],
+    raw_xml: str,
+    filename: str,
+    doc_key: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Compute empirical clinical dataset, provenance citations, validation ledger,
+    Section x Vocabulary heatmap counts, quantitative biomarker series,
+    deterministic entity relationship graph, and active 3D molecular structures.
+    """
+    meta = data.get("document_meta") or {}
+    patient = data.get("patient") or {}
+    summary = data.get("summary") or {}
+    sections = data.get("sections") or {}
+
+    patient_name = (patient.get("name") or {}).get("full_name") or summary.get("patient_name") or "Unidentified Patient"
+    dob = patient.get("birth_time") or summary.get("date_of_birth") or "Unspecified"
+    gender = (patient.get("gender") or {}).get("display_name") or summary.get("gender") or "Unspecified"
+    doc_title = meta.get("title") or "Clinical Document"
+    doc_date = meta.get("effective_time") or "Unspecified"
+    doc_id_obj = meta.get("document_id") or {}
+    doc_id = doc_id_obj.get("extension") or doc_id_obj.get("root") or "Unspecified"
+    doc_type = meta.get("document_type") or {}
+    doc_loinc = doc_type.get("code") or "Unspecified"
+    doc_loinc_name = doc_type.get("display_name") or doc_title
+    template_ids = meta.get("template_ids") or []
+
+    primary_mrn = next(
+        (str(pid["extension"]) for pid in (patient.get("ids") or []) if pid.get("extension")),
+        "Unspecified",
+    )
+
+    allergies_list = collect_section_items(sections, ("allergies",), "entries")
+    meds_list = collect_section_items(sections, MEDICATION_SECTION_KEYS, "entries")
+    problems_list = collect_section_items(sections, PROBLEM_SECTION_KEYS, "entries")
+    vitals_measurements = collect_panel_items(sections, ("vital_signs",), "measurements")
+    labs_list = collect_panel_items(sections, ("results",), "results")
+    imm_list = collect_section_items(sections, ("immunizations",), "entries")
+    enc_list = collect_section_items(sections, ("encounters",), "entries")
+    proc_list = collect_section_items(sections, ("procedures",), "entries")
+    social_list = collect_section_items(sections, ("social_history",), "entries")
+
+    code_systems_summary, heatmap, total_resolved_codes, null_flavor_events = _build_terminology_heatmap(
+        doc_type,
+        allergies_list,
+        meds_list,
+        problems_list,
+        vitals_measurements,
+        labs_list,
+        imm_list,
+        proc_list,
+        enc_list,
+        social_list,
+    )
+    validation_records, warn_count, crit_count, overall_conformance = _build_validation_records(
+        template_ids,
+        doc_loinc,
+        doc_loinc_name,
+        doc_date,
+        patient,
+        summary,
+        patient_name,
+        dob,
+        gender,
+        len(sections),
+        null_flavor_events,
+    )
+    provenance_records = _build_provenance_records(meta, doc_title, doc_id_obj, doc_id, doc_date)
+    quantitative_metrics = _build_quantitative_metrics(vitals_measurements, labs_list, doc_date)
+    relationship_graph = _build_relationship_graph(
+        patient_name,
+        primary_mrn,
+        dob,
+        gender,
+        filename,
+        doc_date,
+        problems_list,
+        meds_list,
+        allergies_list,
+        vitals_measurements,
+        labs_list,
+        proc_list,
+        imm_list,
+        enc_list,
+    )
+    matched_mol_ids = _match_active_molecules(meds_list, allergies_list)
+    clinical_tables = _build_clinical_tables(
+        meds_list,
+        allergies_list,
+        problems_list,
+        quantitative_metrics,
+        labs_list,
+        proc_list,
+        imm_list,
+        enc_list,
+        doc_date,
+    )
 
     return {
         "key": doc_key or filename,
@@ -1003,59 +1165,59 @@ def build_document_record(
             "encounters": len(enc_list),
         },
         "code_systems": code_systems_summary,
-        "heatmap": {
-            "rows": heatmap_rows,
-            "cols": [r["name"] for r in VOCABULARY_REGISTRY],
-            "cells": heatmap_cells,
-        },
+        "heatmap": heatmap,
         "validation_records": validation_records,
         "provenance_records": provenance_records,
         "quantitative_metrics": quantitative_metrics,
-        "relationship_graph": {
-            "nodes": nodes,
-            "edges": edges,
-        },
+        "relationship_graph": relationship_graph,
         "active_molecules": matched_mol_ids,
-        "clinical_tables": {
-            "medications": meds_rows,
-            "allergies": allergy_rows,
-            "problems": problem_rows,
-            "observations": obs_rows,
-            "activities": proc_imm_rows,
-        },
+        "clinical_tables": clinical_tables,
         "raw_xml": raw_xml,
-        "parsed_data": compact_parsed,
+        "parsed_data": {k: v for k, v in data.items() if k != "all_sections"},
     }
 
 
-def _collect_workspace_documents(project_root: str) -> List[Dict[str, Any]]:
+def collect_workspace_documents(project_root: str) -> List[Dict[str, Any]]:
+    """Read and parse all C-CDA sample documents under project_root/samples in a single disk pass."""
     samples_dir = os.path.join(project_root, "samples")
     docs: List[Dict[str, Any]] = []
     if not os.path.isdir(samples_dir):
         return docs
 
     for fname in sorted(os.listdir(samples_dir)):
-        if not fname.lower().endswith((".xml", ".ccda", ".cda")):
+        if not fname.lower().endswith(CCDA_FILE_EXTENSIONS):
             continue
         fpath = os.path.join(samples_dir, fname)
         try:
-            with open(fpath, "r", encoding="utf-8", errors="replace") as xf:
-                raw_xml = xf.read()
-            parsed = parse_ccda_file(fpath, strict=False)
+            with open(fpath, "rb") as xf:
+                raw_bytes = xf.read()
+            raw_xml = raw_bytes.decode("utf-8", errors="replace")
+            parsed = parse_ccda(raw_bytes, strict=False)
             docs.append(build_document_record(parsed, raw_xml, fname, doc_key=fname))
         except Exception:
             continue
     return docs
 
 
-def generate_workspace_dashboard_html(project_root: Optional[str] = None) -> str:
+_collect_workspace_documents = collect_workspace_documents
+
+
+def generate_workspace_dashboard_html(
+    project_root: Optional[str] = None,
+    *,
+    documents: Optional[List[Dict[str, Any]]] = None,
+) -> str:
     """
     Build the standalone self-contained dashboard.html populated with all empirical
     C-CDA workspace documents, validation records, provenance citations, and 3D structures.
     """
-    if not project_root:
-        project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    docs = _collect_workspace_documents(project_root)
+    if documents is not None:
+        docs = list(documents)
+    else:
+        if not project_root:
+            project_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        docs = collect_workspace_documents(project_root)
+
     if not docs:
         fallback_data = {
             "document_meta": {"title": "Continuity of Care Document"},
@@ -1099,13 +1261,19 @@ def _render_dashboard_html(
     page_title: str,
 ) -> str:
     host_theme = detect_host_system_theme()
-    mapping_sections = copy.deepcopy(MAPPING_SECTIONS)
-
     first_doc = documents[0]
-    for sec in mapping_sections:
-        if sec["id"] == "full_files":
-            sec["cda_template"] = first_doc["filename"]
-            sec["loinc"] = f"{first_doc['doc_loinc']} ({first_doc['doc_loinc_name']})"
+    mapping_sections = [
+        (
+            {
+                **sec,
+                "cda_template": first_doc["filename"],
+                "loinc": f"{first_doc['doc_loinc']} ({first_doc['doc_loinc_name']})",
+            }
+            if sec["id"] == "full_files"
+            else sec
+        )
+        for sec in MAPPING_SECTIONS
+    ]
 
     bundle = {
         "system_theme": host_theme,
@@ -2405,19 +2573,26 @@ def _render_dashboard_html(
       return fallback || PALETTE.teal;
     }}
 
-    function highlightRawText(rawStr, query) {{
+    function highlightAndCount(rawStr, query) {{
       const s = String(rawStr === null || rawStr === undefined ? "" : rawStr);
-      if (!query) return escapeHtml(s);
+      if (!query) return {{ html: escapeHtml(s), count: 0 }};
       const re = new RegExp(escapeRegExp(query), "gi");
-      let out = "";
+      const chunks = [];
       let last = 0;
+      let count = 0;
       let m;
       while ((m = re.exec(s)) !== null) {{
         if (m[0].length === 0) break;
-        out += escapeHtml(s.slice(last, m.index)) + '<mark class="search-hit">' + escapeHtml(m[0]) + "</mark>";
+        chunks.push(escapeHtml(s.slice(last, m.index)), '<mark class="search-hit">', escapeHtml(m[0]), "</mark>");
         last = m.index + m[0].length;
+        count += 1;
       }}
-      return out + escapeHtml(s.slice(last));
+      chunks.push(escapeHtml(s.slice(last)));
+      return {{ html: chunks.join(""), count: count }};
+    }}
+
+    function highlightRawText(rawStr, query) {{
+      return highlightAndCount(rawStr, query).html;
     }}
 
     // =========================================================================
@@ -3003,18 +3178,18 @@ def _render_dashboard_html(
         state.mol3d.lastY = e.clientY;
       }});
       window.addEventListener("mousemove", function (e) {{
-        if (state.mol3d.dragging) {{
-          const dx = e.clientX - state.mol3d.lastX;
-          const dy = e.clientY - state.mol3d.lastY;
-          state.mol3d.lastX = e.clientX;
-          state.mol3d.lastY = e.clientY;
-          state.mol3d.rotY += dx * 0.011;
-          state.mol3d.rotX = Math.max(-1.45, Math.min(1.45, state.mol3d.rotX + dy * 0.011));
-          draw3DScene();
-          return;
-        }}
+        if (!state.mol3d.dragging) return;
+        const dx = e.clientX - state.mol3d.lastX;
+        const dy = e.clientY - state.mol3d.lastY;
+        state.mol3d.lastX = e.clientX;
+        state.mol3d.lastY = e.clientY;
+        state.mol3d.rotY += dx * 0.011;
+        state.mol3d.rotX = Math.max(-1.45, Math.min(1.45, state.mol3d.rotX + dy * 0.011));
+        draw3DScene();
+      }});
+      svg3d.addEventListener("mousemove", function (e) {{
+        if (state.mol3d.dragging) return;
         const rect = svg3d.getBoundingClientRect();
-        if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom) return;
         const mx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 680;
         const my = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 310;
         let hit = null;
@@ -3031,6 +3206,12 @@ def _render_dashboard_html(
           updateMoleculeReadout();
         }}
       }});
+      svg3d.addEventListener("mouseleave", function () {{
+        if (state.mol3d.hoveredAtom) {{
+          state.mol3d.hoveredAtom = null;
+          updateMoleculeReadout();
+        }}
+      }});
       window.addEventListener("mouseup", function () {{
         state.mol3d.dragging = false;
       }});
@@ -3044,6 +3225,7 @@ def _render_dashboard_html(
       document.getElementById("toggle-spin-btn").addEventListener("click", function (ev) {{
         state.mol3d.autoSpin = !state.mol3d.autoSpin;
         ev.currentTarget.classList.toggle("active", state.mol3d.autoSpin);
+        if (state.mol3d.autoSpin) schedule3DSpin();
       }});
 
       document.getElementById("toggle-renderer-btn").addEventListener("click", function () {{
@@ -3052,7 +3234,11 @@ def _render_dashboard_html(
         draw3DScene();
       }});
 
-      requestAnimationFrame(tick3DSpin);
+      document.addEventListener("visibilitychange", function () {{
+        if (!document.hidden && state.mol3d.autoSpin) schedule3DSpin();
+      }});
+
+      schedule3DSpin();
     }}
 
     function updateRendererButtons() {{
@@ -3098,7 +3284,8 @@ def _render_dashboard_html(
       }}
     }}
 
-    function projectMolecule(mol, width, height) {{
+    function getMoleculeBounds(mol) {{
+      if (mol._bounds) return mol._bounds;
       const atoms = mol.atoms || [];
       let cx = 0, cy = 0, cz = 0;
       atoms.forEach(function (a) {{ cx += a.x; cy += a.y; cz += a.z; }});
@@ -3111,6 +3298,14 @@ def _render_dashboard_html(
         const r = Math.sqrt(dx * dx + dy * dy + dz * dz);
         if (r > maxR) maxR = r;
       }});
+      mol._bounds = {{ cx: cx, cy: cy, cz: cz, maxR: maxR }};
+      return mol._bounds;
+    }}
+
+    function projectMolecule(mol, width, height) {{
+      const atoms = mol.atoms || [];
+      const bounds = getMoleculeBounds(mol);
+      const cx = bounds.cx, cy = bounds.cy, cz = bounds.cz, maxR = bounds.maxR;
 
       const cosY = Math.cos(state.mol3d.rotY), sinY = Math.sin(state.mol3d.rotY);
       const cosX = Math.cos(state.mol3d.rotX), sinX = Math.sin(state.mol3d.rotX);
@@ -3192,12 +3387,21 @@ def _render_dashboard_html(
       svg3d.innerHTML = parts.join("");
     }}
 
+    let mol3dSpinPending = false;
+    function schedule3DSpin() {{
+      if (mol3dSpinPending || !state.mol3d.autoSpin || (typeof document !== "undefined" && document.hidden)) return;
+      mol3dSpinPending = true;
+      requestAnimationFrame(tick3DSpin);
+    }}
+
     function tick3DSpin() {{
-      if (state.mol3d.autoSpin && !state.mol3d.dragging) {{
+      mol3dSpinPending = false;
+      if (!state.mol3d.autoSpin || (typeof document !== "undefined" && document.hidden)) return;
+      if (!state.mol3d.dragging) {{
         state.mol3d.rotY += 0.0065;
         draw3DScene();
       }}
-      requestAnimationFrame(tick3DSpin);
+      schedule3DSpin();
     }}
 
     // =========================================================================
@@ -3357,25 +3561,49 @@ def _render_dashboard_html(
       const sec = sections.find(function (s) {{ return s.id === state.mapTab; }}) || sections[0];
       const isFull = sec.id === "full_files";
 
+      const DEDICATED_SECTION_KEYS = {{
+        allergies: true,
+        medications: true,
+        discharge_medications: true,
+        medications_administered: true,
+        problems: true,
+        discharge_diagnoses: true,
+        admission_diagnoses: true,
+        vital_signs: true,
+        results: true,
+        immunizations: true,
+        encounters: true,
+        procedures: true
+      }};
+
       function getLiveJsonForSection(d, secId) {{
+        if (!d._liveJsonCache) d._liveJsonCache = {{}};
+        if (Object.prototype.hasOwnProperty.call(d._liveJsonCache, secId)) {{
+          return d._liveJsonCache[secId];
+        }}
         const pd = d.parsed_data || {{}};
         const secs = pd.sections || {{}};
-        if (secId === "full_files") return JSON.stringify(pd, null, 2);
-        if (secId === "header_demographics") return JSON.stringify({{ document_meta: pd.document_meta, patient: pd.patient }}, null, 2);
-        if (secId === "allergies") return JSON.stringify(secs.allergies || {{ info: "No allergies section in active document" }}, null, 2);
-        if (secId === "medications") return JSON.stringify(secs.medications || secs.discharge_medications || secs.medications_administered || {{ info: "No medications section" }}, null, 2);
-        if (secId === "problems") return JSON.stringify(secs.problems || secs.discharge_diagnoses || secs.admission_diagnoses || {{ info: "No problems section" }}, null, 2);
-        if (secId === "vital_signs") return JSON.stringify(secs.vital_signs || {{ info: "No vital signs section" }}, null, 2);
-        if (secId === "results") return JSON.stringify(secs.results || {{ info: "No lab results section" }}, null, 2);
-        if (secId === "immunizations") return JSON.stringify(secs.immunizations || {{ info: "No immunizations section" }}, null, 2);
-        if (secId === "encounters_procedures") return JSON.stringify({{ encounters: secs.encounters || null, procedures: secs.procedures || null }}, null, 2);
-        if (secId === "social_history_plan") {{
-          const narrativeKeys = ["social_history", "plan_of_care", "assessment_and_plan", "hospital_course", "hospital_discharge_instructions", "reason_for_referral", "custom_unregistered_telehealth_notes"];
-          const out = {{}};
-          narrativeKeys.forEach(function (k) {{ if (secs[k]) out[k] = secs[k]; }});
-          return JSON.stringify(out, null, 2);
+        let payload;
+        if (secId === "full_files") payload = pd;
+        else if (secId === "header_demographics") payload = {{ document_meta: pd.document_meta, patient: pd.patient }};
+        else if (secId === "allergies") payload = secs.allergies || {{ info: "No allergies section in active document" }};
+        else if (secId === "medications") payload = secs.medications || secs.discharge_medications || secs.medications_administered || {{ info: "No medications section" }};
+        else if (secId === "problems") payload = secs.problems || secs.discharge_diagnoses || secs.admission_diagnoses || {{ info: "No problems section" }};
+        else if (secId === "vital_signs") payload = secs.vital_signs || {{ info: "No vital signs section" }};
+        else if (secId === "results") payload = secs.results || {{ info: "No lab results section" }};
+        else if (secId === "immunizations") payload = secs.immunizations || {{ info: "No immunizations section" }};
+        else if (secId === "encounters_procedures") payload = {{ encounters: secs.encounters || null, procedures: secs.procedures || null }};
+        else if (secId === "social_history_plan") {{
+          payload = {{}};
+          Object.keys(secs).forEach(function (k) {{
+            if (!DEDICATED_SECTION_KEYS[k] && secs[k]) payload[k] = secs[k];
+          }});
+        }} else {{
+          payload = pd;
         }}
-        return JSON.stringify(pd, null, 2);
+        const formatted = JSON.stringify(payload, null, 2);
+        d._liveJsonCache[secId] = formatted;
+        return formatted;
       }}
 
       const xmlSource = isFull ? doc.raw_xml : sec.xml_snippet;
@@ -3393,8 +3621,10 @@ def _render_dashboard_html(
         '<div class="mono">LOINC: ' + escapeHtml(isFull ? doc.doc_loinc : sec.loinc) +
         ' | Template: ' + escapeHtml(isFull ? doc.filename : sec.cda_template) + '</div>';
 
-      document.querySelector("#xml-code-pre code").innerHTML = highlightRawText(xmlSource, q);
-      document.querySelector("#json-code-pre code").innerHTML = highlightRawText(jsonSource, q);
+      const xmlHl = highlightAndCount(xmlSource, q);
+      const jsonHl = highlightAndCount(jsonSource, q);
+      document.querySelector("#xml-code-pre code").innerHTML = xmlHl.html;
+      document.querySelector("#json-code-pre code").innerHTML = jsonHl.html;
 
       // Filter conversion rules across all sections if search query is active, otherwise show active section
       let fieldsToRender = sec.fields || [];
@@ -3434,10 +3664,7 @@ def _render_dashboard_html(
       if (!q) {{
         badge.classList.add("hidden");
       }} else {{
-        const re = new RegExp(escapeRegExp(q), "gi");
-        const xHits = (String(xmlSource || "").match(re) || []).length;
-        const jHits = (String(jsonSource || "").match(re) || []).length;
-        const total = xHits + jHits + fieldsToRender.length;
+        const total = xmlHl.count + jsonHl.count + fieldsToRender.length;
         badge.classList.remove("hidden");
         badge.className = "search-badge " + (total > 0 ? "has-hits" : "no-hits");
         badge.textContent = String(total);

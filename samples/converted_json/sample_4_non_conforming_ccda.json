@@ -136,8 +136,7 @@
         {
           "medication": {
             "reference_id": "missing_med_item_999",
-            "null_flavor": "OTH",
-            "display_name": null
+            "null_flavor": "OTH"
           },
           "status": "active",
           "dose": {
@@ -388,8 +387,7 @@
         {
           "medication": {
             "reference_id": "missing_med_item_999",
-            "null_flavor": "OTH",
-            "display_name": null
+            "null_flavor": "OTH"
           },
           "status": "active",
           "dose": {

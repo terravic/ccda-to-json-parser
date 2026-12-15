@@ -17,7 +17,7 @@ Supports standard terminologies:
 """
 
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Mapping, Optional
 import xml.etree.ElementTree as ET
 
 from .xml_utils import find_child, find_children, get_attr, get_null_flavor, get_text
@@ -54,7 +54,10 @@ KNOWN_CODE_SYSTEMS: Dict[str, str] = {
 }
 
 
-def parse_code(elem: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
+def parse_code(
+    elem: Optional[ET.Element],
+    ref_map: Optional[Mapping[str, str]] = None,
+) -> Optional[Dict[str, Any]]:
     """
     Parses an HL7 CD, CE, CV, CS, or SC coded element.
     Extracts code, displayName, codeSystem, codeSystemName, translations,
@@ -70,27 +73,19 @@ def parse_code(elem: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
     code_system_name = get_attr(elem, "codeSystemName")
     code_system_version = get_attr(elem, "codeSystemVersion")
 
-    # If codeSystemName is missing, resolve from OID dictionary
     if code_system and not code_system_name:
         code_system_name = KNOWN_CODE_SYSTEMS.get(code_system)
 
-    # Extract original text and reference
     orig_text_el = find_child(elem, "originalText")
-    original_text = None
-    reference_id = None
-    if orig_text_el is not None:
-        original_text = get_text(orig_text_el)
-        ref_el = find_child(orig_text_el, "reference")
-        if ref_el is not None:
-            ref_val = get_attr(ref_el, "value")
-            if ref_val:
-                reference_id = ref_val.lstrip("#")
+    original_text = get_text(orig_text_el) if orig_text_el is not None else None
+    ref_val = get_attr(find_child(orig_text_el, "reference"), "value")
+    reference_id = ref_val.lstrip("#") if ref_val else None
 
-    # If display_name is missing, try original_text or tag inner text
     if not display_name and original_text:
         display_name = original_text
+    if not display_name and reference_id and ref_map:
+        display_name = ref_map.get(reference_id)
 
-    # Extract translations (alternative codings)
     translations: List[Dict[str, Any]] = []
     for trans_el in find_children(elem, "translation"):
         trans_dict = parse_single_code(trans_el)
@@ -141,7 +136,20 @@ def parse_single_code(elem: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
     return result if result else None
 
 
-def parse_value_element(elem: Optional[ET.Element]) -> Optional[Any]:
+def _parse_pq_bound(bound_el: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
+    val = get_attr(bound_el, "value")
+    if not val:
+        return None
+    return {
+        "value": float(val.strip()) if is_number(val) else val,
+        "unit": get_attr(bound_el, "unit"),
+    }
+
+
+def parse_value_element(
+    elem: Optional[ET.Element],
+    ref_map: Optional[Mapping[str, str]] = None,
+) -> Optional[Any]:
     """
     Parses an HL7 <value> element which can be:
     - PQ (Physical Quantity): value and unit (e.g. value="120" unit="mm[Hg]")
@@ -162,30 +170,30 @@ def parse_value_element(elem: Optional[ET.Element]) -> Optional[Any]:
     val = get_attr(elem, "value")
     unit = get_attr(elem, "unit")
     if val is not None and (unit is not None or xsi_local == "pq"):
-        res: Dict[str, Any] = {
+        quantity: Dict[str, Any] = {
             "type": "PQ",
             "value": float(val.strip()) if is_number(val) else val,
             "unit": unit,
             "formatted": f"{val} {unit}".strip() if unit else str(val),
         }
         if null_flavor:
-            res["null_flavor"] = null_flavor
-        return res
+            quantity["null_flavor"] = null_flavor
+        return quantity
 
     # Check for Coded Value (CD / CE / CV / CS / SC)
     code = get_attr(elem, "code")
     if code is not None or xsi_local in ("cd", "ce", "cv", "cs", "sc"):
-        cd_data = parse_code(elem)
+        cd_data = parse_code(elem, ref_map=ref_map)
         if cd_data:
             cd_data["type"] = "CD"
             return cd_data
 
     # Check for string or boolean or numeric value attr
     if val is not None:
-        if val.strip().lower() in ("true", "false"):
-            return {"type": "BL", "value": val.strip().lower() == "true"}
-        if is_number(val):
-            s_val = val.strip()
+        s_val = val.strip()
+        if s_val.lower() in ("true", "false"):
+            return {"type": "BL", "value": s_val.lower() == "true"}
+        if is_number(s_val):
             try:
                 num: Any = float(s_val) if ("." in s_val or "e" in s_val.lower()) else int(s_val)
                 return {"type": "NUM", "value": num}
@@ -197,19 +205,15 @@ def parse_value_element(elem: Optional[ET.Element]) -> Optional[Any]:
     low_el = find_child(elem, "low")
     high_el = find_child(elem, "high")
     if low_el is not None or high_el is not None:
-        low_val = get_attr(low_el, "value") if low_el is not None else None
-        low_unit = get_attr(low_el, "unit") if low_el is not None else None
-        high_val = get_attr(high_el, "value") if high_el is not None else None
-        high_unit = get_attr(high_el, "unit") if high_el is not None else None
         return {
             "type": "IVL_PQ",
-            "low": {"value": float(low_val.strip()) if low_val and is_number(low_val) else low_val, "unit": low_unit} if low_val else None,
-            "high": {"value": float(high_val.strip()) if high_val and is_number(high_val) else high_val, "unit": high_unit} if high_val else None,
+            "low": _parse_pq_bound(low_el),
+            "high": _parse_pq_bound(high_el),
         }
 
     # Preserve originalText / reference / translations when nullFlavor is present
     if null_flavor:
-        coded = parse_code(elem)
+        coded = parse_code(elem, ref_map=ref_map)
         return coded or {"null_flavor": null_flavor}
 
     # Fallback to inner text
@@ -225,14 +229,13 @@ def is_number(s: Any) -> bool:
     if s is None or isinstance(s, bool):
         return False
     if isinstance(s, (int, float)):
-        return not (math.isnan(s) or math.isinf(s))
+        return math.isfinite(s)
     if not isinstance(s, str):
         return False
     s_str = s.strip()
     if not s_str:
         return False
     try:
-        val = float(s_str)
-        return not (math.isnan(val) or math.isinf(val))
+        return math.isfinite(float(s_str))
     except (ValueError, TypeError):
         return False

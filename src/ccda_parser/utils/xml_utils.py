@@ -5,10 +5,11 @@ Handles namespace stripping, prefix management, robust element lookup,
 and nullFlavor / attribute extraction.
 """
 
+import codecs
 import copy
 import os
 import re
-from typing import Dict, List, Optional, Union
+from typing import Dict, List, Optional, Tuple, Union
 import xml.etree.ElementTree as ET
 
 try:
@@ -16,13 +17,34 @@ try:
 except ImportError:
     _SafeET = None
 
+CCDA_FILE_EXTENSIONS: Tuple[str, ...] = (".xml", ".ccda", ".cda")
 _DTD_PATTERN = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_DTD_BYTES_PATTERN = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+def safe_relpath(path: str, start: str) -> str:
+    """Return path relative to start, falling back to path across Windows drives."""
+    try:
+        return os.path.relpath(path, start)
+    except ValueError:
+        return path
+
+
+def _strip_utf8_bom(raw_bytes: bytes) -> bytes:
+    if raw_bytes.startswith(codecs.BOM_UTF8):
+        return raw_bytes[len(codecs.BOM_UTF8):]
+    return raw_bytes
+
+
+def _read_xml_file(path: Union[str, os.PathLike]) -> bytes:
+    with open(os.fspath(path), "rb") as f:
+        return _strip_utf8_bom(f.read())
 
 
 def _reject_dtd(raw: Union[str, bytes]) -> None:
     """Reject XML DOCTYPE/ENTITY declarations when defusedxml is unavailable."""
-    text = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else raw
-    if _DTD_PATTERN.search(text):
+    matched = _DTD_BYTES_PATTERN.search(raw) if isinstance(raw, bytes) else _DTD_PATTERN.search(raw)
+    if matched:
         raise ValueError("XML DOCTYPE/ENTITY declarations are forbidden for security reasons")
 
 
@@ -42,9 +64,9 @@ def strip_namespaces(elem: ET.Element) -> ET.Element:
     for el in elem.iter():
         if "}" in el.tag:
             el.tag = el.tag.split("}", 1)[1]  # Strip namespace URI
-        # Clean attributes without overwriting existing unprefixed attributes
-        for key in list(el.attrib.keys()):
-            if "}" in key:
+        # Clean namespaced attributes without overwriting existing unprefixed attributes
+        if el.attrib and any("}" in key for key in el.attrib):
+            for key in [k for k in el.attrib if "}" in k]:
                 clean_key = key.split("}", 1)[1]
                 val = el.attrib.pop(key)
                 if clean_key not in el.attrib:
@@ -77,24 +99,15 @@ def parse_xml(
     elif is_file is True or (isinstance(xml_source, os.PathLike) and is_file is not False):
         if not isinstance(xml_source, (str, os.PathLike)):
             raise ValueError(f"Expected file path (str or PathLike), got {type(xml_source)}")
-        with open(os.fspath(xml_source), "rb") as f:
-            raw_bytes = f.read()
-        if raw_bytes.startswith(b"\xef\xbb\xbf"):
-            raw_bytes = raw_bytes[3:]
-        root = _fromstring_safe(raw_bytes)
+        root = _fromstring_safe(_read_xml_file(xml_source))
     elif isinstance(xml_source, os.PathLike):
         raise ValueError("Use parse_ccda_file() or is_file=True to parse a file path")
     elif isinstance(xml_source, bytes):
-        raw_bytes = xml_source[3:] if xml_source.startswith(b"\xef\xbb\xbf") else xml_source
-        root = _fromstring_safe(raw_bytes)
+        root = _fromstring_safe(_strip_utf8_bom(xml_source))
     elif isinstance(xml_source, str):
         clean_str = xml_source.lstrip("\ufeff")
         if is_file is None and not clean_str.lstrip().startswith("<"):
-            with open(xml_source, "rb") as f:
-                raw_bytes = f.read()
-            if raw_bytes.startswith(b"\xef\xbb\xbf"):
-                raw_bytes = raw_bytes[3:]
-            root = _fromstring_safe(raw_bytes)
+            root = _fromstring_safe(_read_xml_file(xml_source))
         else:
             root = _fromstring_safe(clean_str)
     else:
