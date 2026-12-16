@@ -2,7 +2,7 @@
 Unit tests for C-CDA XML to JSON parser components.
 """
 
-import json
+from html.parser import HTMLParser
 import os
 import sys
 import unittest
@@ -13,9 +13,36 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 
 from ccda_parser import CCDAParser, parse_ccda
 from ccda_parser.utils.code_utils import parse_code, parse_value_element
-from ccda_parser.utils.date_utils import format_period, parse_effective_time, parse_hl7_date
+from ccda_parser.utils.date_utils import format_period, parse_hl7_date
 from ccda_parser.utils.narrative_utils import extract_narrative_text, parse_narrative_tables
-from ccda_parser.utils.xml_utils import parse_xml, strip_namespaces
+
+
+class _ThemeControlsHTMLParser(HTMLParser):
+    """Extract the segmented theme group and its icon-only button metadata."""
+
+    def __init__(self):
+        super().__init__()
+        self.group_attrs = None
+        self.buttons = {}
+        self._active_btn = None
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        if tag == "div" and "theme-segmented" in (attr_map.get("class") or "").split():
+            self.group_attrs = attr_map
+        elif tag == "button" and (attr_map.get("id") or "").startswith("theme-btn-"):
+            self._active_btn = attr_map["id"]
+            self.buttons[self._active_btn] = {"attrs": attr_map, "svgs": [], "text": []}
+        elif tag == "svg" and self._active_btn is not None:
+            self.buttons[self._active_btn]["svgs"].append(attr_map)
+
+    def handle_endtag(self, tag):
+        if tag == "button" and self._active_btn is not None:
+            self._active_btn = None
+
+    def handle_data(self, data):
+        if self._active_btn is not None:
+            self.buttons[self._active_btn]["text"].append(data)
 
 
 class TestDateUtils(unittest.TestCase):
@@ -183,13 +210,7 @@ class TestVisualizer(unittest.TestCase):
         from ccda_parser import visualizer as viz
 
         viz._GSETTINGS_THEME_CACHE.clear()
-        clean_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k not in ("GTK_THEME", "COLORFGBG", "XDG_CONFIG_HOME", "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")
-        }
-        clean_env["GTK_THEME"] = "Adwaita:light"
-        with mock.patch.dict(os.environ, clean_env, clear=True), mock.patch.object(
+        with mock.patch.dict(os.environ, {"GTK_THEME": "Adwaita:light"}, clear=True), mock.patch.object(
             viz.subprocess, "run", side_effect=AssertionError("gsettings should not run when GTK_THEME is explicit")
         ):
             host_theme = viz.detect_host_system_theme()
@@ -206,13 +227,27 @@ class TestVisualizer(unittest.TestCase):
         self.assertNotIn('<link rel="stylesheet"', html_out)
         self.assertNotIn('<script src="http', html_out)
 
-        # Segmented theme selector (Light, Dark, System)
-        self.assertIn('id="theme-btn-light"', html_out)
-        self.assertIn('id="theme-btn-dark"', html_out)
-        self.assertIn('id="theme-btn-system"', html_out)
-        self.assertIn('data-theme-mode="light"', html_out)
-        self.assertIn('data-theme-mode="dark"', html_out)
-        self.assertIn('data-theme-mode="system"', html_out)
+        # Icon-only segmented theme selector (Light, Dark, System) with zero visible text
+        theme_parser = _ThemeControlsHTMLParser()
+        theme_parser.feed(html_out)
+        self.assertIsNotNone(theme_parser.group_attrs, "Missing .theme-segmented control group")
+        self.assertEqual(theme_parser.group_attrs.get("role"), "group")
+        self.assertEqual(theme_parser.group_attrs.get("aria-label"), "Color theme")
+        for btn_id, mode, label, expected_pressed in (
+            ("theme-btn-light", "light", "Light theme", "false"),
+            ("theme-btn-dark", "dark", "Dark theme", "false"),
+            ("theme-btn-system", "system", "System theme", "true"),
+        ):
+            self.assertIn(btn_id, theme_parser.buttons, f"Missing theme button {btn_id}")
+            btn = theme_parser.buttons[btn_id]
+            self.assertEqual(btn["attrs"].get("data-theme-mode"), mode)
+            self.assertEqual(btn["attrs"].get("title"), label)
+            self.assertEqual(btn["attrs"].get("aria-label"), label)
+            self.assertEqual(btn["attrs"].get("aria-pressed"), expected_pressed)
+            self.assertEqual(len(btn["svgs"]), 1, f"Expected 1 inline SVG in {btn_id}")
+            self.assertEqual(btn["svgs"][0].get("aria-hidden"), "true")
+            visible_text = "".join(btn["text"]).strip()
+            self.assertEqual(visible_text, "", f"Theme button {btn_id} must be icon-only, found text: {visible_text!r}")
         self.assertIn("prefers-color-scheme: dark", html_out)
 
         # Exact Light & Dark Mode tokens (DESIGN.md Section 3)

@@ -2,7 +2,6 @@
 End-to-end tests for synthetic sample C-CDA XML documents.
 """
 
-import json
 import os
 import sys
 import unittest

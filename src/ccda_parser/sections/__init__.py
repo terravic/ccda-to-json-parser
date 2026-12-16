@@ -16,8 +16,7 @@ from .procedures import parse_procedures_section
 from .results import parse_results_section
 from .social_history import parse_social_history_section
 from .vital_signs import parse_vital_signs_section
-from ..utils.code_utils import parse_code
-from ..utils.xml_utils import find_child, get_template_ids, get_text
+from ..utils.xml_utils import find_child, get_attr, get_template_ids, get_text
 
 # Mapping of known template IDs to section names
 TEMPLATE_MAP: Dict[str, str] = {
@@ -114,8 +113,10 @@ KNOWN_SECTION_TYPES: FrozenSet[str] = frozenset(
 )
 
 # Ordered title keyword rules (order matters for overlapping terms like discharge/assessment)
+_ALLERGY_TITLE_KEYWORDS = ("allerg", "adverse")
+_MEDICATION_TITLE_KEYWORDS = ("medicat", "medicine", "prescription", "drug")
+_PROBLEM_TITLE_KEYWORDS = ("problem", "condition", "diagnos")
 _TITLE_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
-    (("allerg", "adverse"), "allergies"),
     (("immuniz", "vaccin"), "immunizations"),
     (("vital",), "vital_signs"),
     (("result", "lab", "diagnostic"), "results"),
@@ -129,8 +130,6 @@ _TITLE_RULES: Tuple[Tuple[Tuple[str, ...], str], ...] = (
     (("discharge instruction",), "hospital_discharge_instructions"),
     (("assessment",), "assessment_and_plan"),
 )
-_MEDICATION_TITLE_KEYWORDS = ("medicat", "medicine", "prescription", "drug")
-_PROBLEM_TITLE_KEYWORDS = ("problem", "condition", "diagnos")
 
 
 def identify_section_type(section_el: ET.Element) -> str:
@@ -143,12 +142,13 @@ def identify_section_type(section_el: ET.Element) -> str:
         if raw_root in TEMPLATE_MAP:
             return TEMPLATE_MAP[raw_root]
 
-    code_dict = parse_code(find_child(section_el, "code"))
-    if code_dict and code_dict.get("code") in LOINC_MAP:
-        return LOINC_MAP[code_dict["code"]]
+    sec_code = get_attr(find_child(section_el, "code"), "code")
+    if sec_code in LOINC_MAP:
+        return LOINC_MAP[sec_code]
 
-    title = (get_text(find_child(section_el, "title")) or "").lower()
-    if any(kw in title for kw in ("allerg", "adverse")):
+    title = get_text(find_child(section_el, "title")).lower()
+    # Check allergies before medications so "Drug Allergies" doesn't match "drug"
+    if any(kw in title for kw in _ALLERGY_TITLE_KEYWORDS):
         return "allergies"
     if any(kw in title for kw in _MEDICATION_TITLE_KEYWORDS):
         if "discharge" in title:
@@ -163,7 +163,7 @@ def identify_section_type(section_el: ET.Element) -> str:
             return "admission_diagnoses"
         return "problems"
 
-    for keywords, sec_type in _TITLE_RULES[1:]:
+    for keywords, sec_type in _TITLE_RULES:
         if any(kw in title for kw in keywords):
             return sec_type
 

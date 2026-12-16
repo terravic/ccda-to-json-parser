@@ -28,7 +28,6 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from ccda_parser import (
-    CCDAParser,
     ParsedCCDA,
     generate_patient_dashboard_html,
     generate_workspace_dashboard_html,
@@ -567,34 +566,23 @@ class TestDuplicateSectionsAndVisualizer(unittest.TestCase):
 
     def test_detect_host_system_theme_env_isolation(self):
         viz._GSETTINGS_THEME_CACHE.clear()
-        with mock.patch.dict(os.environ, {"GTK_THEME": "Adwaita:light"}, clear=True), mock.patch.object(
-            viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called")
-        ):
-            self.assertEqual(viz.detect_host_system_theme(), "light")
-
-        with mock.patch.dict(os.environ, {"COLORFGBG": "0;15"}, clear=True), mock.patch.object(
-            viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called")
-        ):
-            self.assertEqual(viz.detect_host_system_theme(), "light")
-
-        with mock.patch.dict(os.environ, {"COLORFGBG": "15;0"}, clear=True), mock.patch.object(
-            viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called")
-        ):
-            self.assertEqual(viz.detect_host_system_theme(), "dark")
-
         with tempfile.TemporaryDirectory() as td:
             with open(os.path.join(td, "kdeglobals"), "w", encoding="utf-8") as kf:
                 kf.write("[General]\nColorScheme=BreezeDark\n")
-            with mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": td}, clear=True), mock.patch.object(
-                viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called")
-            ):
-                self.assertEqual(viz.detect_host_system_theme(), "dark")
 
-        # Headless Linux (no DISPLAY/WAYLAND_DISPLAY/DBUS) must not spawn gsettings
-        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
-            viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called headless")
-        ):
-            self.assertEqual(viz.detect_host_system_theme(), "light")
+            cases = (
+                ({"GTK_THEME": "Adwaita:light"}, "light"),
+                ({"COLORFGBG": "0;15"}, "light"),
+                ({"COLORFGBG": "15;0"}, "dark"),
+                ({"XDG_CONFIG_HOME": td}, "dark"),
+                # Headless Linux (no DISPLAY/WAYLAND_DISPLAY/DBUS) must not spawn gsettings
+                ({}, "light"),
+            )
+            for env_vars, expected in cases:
+                with self.subTest(env=env_vars), mock.patch.dict(os.environ, env_vars, clear=True), mock.patch.object(
+                    viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called")
+                ):
+                    self.assertEqual(viz.detect_host_system_theme(), expected)
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js required for browser JS regression checks")
@@ -652,22 +640,36 @@ function getEl(id) {
   return elements[id];
 }
 getEl("ccda-data-bundle").textContent = bundleText;
+getEl("theme-btn-light").setAttribute("data-theme-mode", "light");
+getEl("theme-btn-dark").setAttribute("data-theme-mode", "dark");
+getEl("theme-btn-system").setAttribute("data-theme-mode", "system");
 const xmlCodeEl = makeEl("xml-code");
 const jsonCodeEl = makeEl("json-code");
 
 const docListeners = {};
+const storedPrefs = {};
+let throwStorage = false;
+const mqlListeners = [];
+const mqlMock = {
+  matches: false,
+  media: "(prefers-color-scheme: dark)",
+  addEventListener: (ev, fn) => { if (ev === "change") mqlListeners.push(fn); }
+};
 const sandbox = {
   console,
   setTimeout: () => 0,
   clearTimeout: () => {},
   requestAnimationFrame: () => 0,
   URLSearchParams,
-  localStorage: { getItem: () => null, setItem: () => {} },
+  localStorage: {
+    getItem: (k) => { if (throwStorage) throw new Error("blocked"); return Object.prototype.hasOwnProperty.call(storedPrefs, k) ? storedPrefs[k] : null; },
+    setItem: (k, v) => { if (throwStorage) throw new Error("blocked"); storedPrefs[k] = String(v); }
+  },
   navigator: { clipboard: { writeText: () => Promise.reject(new Error("denied")) } },
   window: {
     location: { protocol: "file:", search: "" },
     addEventListener: () => {},
-    matchMedia: () => ({ matches: false, media: "(prefers-color-scheme: dark)", addEventListener: () => {} })
+    matchMedia: () => mqlMock
   },
   document: {
     documentElement: makeEl("html"),
@@ -804,6 +806,44 @@ const svgHtml = getEl("relationship-map-svg").innerHTML;
 if (svgHtml.includes("onload=") || svgHtml.includes("onclick=") || svgHtml.includes("<img")) {
   throw new Error("SVG XSS vector escaped sanitization: " + svgHtml);
 }
+
+// 6. Theme selector switching, aria-pressed, .active class, localStorage guard, and live matchMedia change listener
+const assert = require("assert");
+const rootEl = sandbox.document.documentElement;
+assert.strictEqual(rootEl.getAttribute("data-theme"), "light");
+assert.strictEqual(getEl("theme-btn-system").getAttribute("aria-pressed"), "true");
+assert.strictEqual(getEl("theme-btn-system").classList.contains("active"), true);
+mqlMock.matches = true;
+mqlListeners.forEach(fn => fn({ matches: true }));
+assert.strictEqual(rootEl.getAttribute("data-theme"), "dark");
+
+getEl("theme-btn-light").dispatch("click");
+assert.strictEqual(rootEl.getAttribute("data-theme"), "light");
+assert.strictEqual(getEl("theme-btn-light").getAttribute("aria-pressed"), "true");
+assert.strictEqual(getEl("theme-btn-light").classList.contains("active"), true);
+assert.strictEqual(getEl("theme-btn-system").getAttribute("aria-pressed"), "false");
+assert.strictEqual(getEl("theme-btn-system").classList.contains("active"), false);
+assert.strictEqual(storedPrefs["ccda-dashboard-theme-mode"], "light");
+
+// Live OS matchMedia change must be ignored while an explicit theme mode is selected
+mqlMock.matches = true;
+mqlListeners.forEach(fn => fn({ matches: true }));
+assert.strictEqual(rootEl.getAttribute("data-theme"), "light");
+
+throwStorage = true;
+getEl("theme-btn-dark").dispatch("click");
+assert.strictEqual(rootEl.getAttribute("data-theme"), "dark");
+assert.strictEqual(getEl("theme-btn-dark").getAttribute("aria-pressed"), "true");
+assert.strictEqual(getEl("theme-btn-dark").classList.contains("active"), true);
+assert.strictEqual(getEl("theme-btn-light").getAttribute("aria-pressed"), "false");
+assert.strictEqual(getEl("theme-btn-light").classList.contains("active"), false);
+
+getEl("theme-btn-system").dispatch("click");
+mqlMock.matches = false;
+mqlListeners.forEach(fn => fn({ matches: false }));
+assert.strictEqual(rootEl.getAttribute("data-theme"), "light");
+assert.strictEqual(getEl("theme-btn-system").getAttribute("aria-pressed"), "true");
+assert.strictEqual(getEl("theme-btn-system").classList.contains("active"), true);
 console.log("NODE_JS_TESTS_OK");
 """
         with tempfile.TemporaryDirectory() as td:

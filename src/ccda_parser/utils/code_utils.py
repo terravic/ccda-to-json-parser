@@ -23,6 +23,10 @@ import xml.etree.ElementTree as ET
 from .xml_utils import find_child, find_children, get_attr, get_null_flavor, get_text
 
 
+US_REALM_HEADER_OID = "2.16.840.1.113883.10.20.22.1.1"
+PLACEHOLDER_DOC_CODE = "00000-0"
+SNOMED_CT_OID = "2.16.840.1.113883.6.96"
+
 # Standard OID to Code System Name mappings
 KNOWN_CODE_SYSTEMS: Dict[str, str] = {
     "2.16.840.1.113883.6.96": "SNOMED CT",
@@ -54,6 +58,26 @@ KNOWN_CODE_SYSTEMS: Dict[str, str] = {
 }
 
 
+def _extract_base_code_fields(elem: ET.Element, *, allow_empty_code: bool) -> Dict[str, Any]:
+    code = get_attr(elem, "code")
+    display_name = get_attr(elem, "displayName")
+    code_system = get_attr(elem, "codeSystem")
+    code_system_name = get_attr(elem, "codeSystemName") or (
+        KNOWN_CODE_SYSTEMS.get(code_system) if code_system else None
+    )
+
+    result: Dict[str, Any] = {}
+    if code is not None if allow_empty_code else bool(code):
+        result["code"] = code
+    if display_name:
+        result["display_name"] = display_name
+    if code_system:
+        result["code_system"] = code_system
+    if code_system_name:
+        result["code_system_name"] = code_system_name
+    return result
+
+
 def parse_code(
     elem: Optional[ET.Element],
     ref_map: Optional[Mapping[str, str]] = None,
@@ -66,41 +90,26 @@ def parse_code(
     if elem is None:
         return None
 
+    result = _extract_base_code_fields(elem, allow_empty_code=True)
     null_flavor = get_null_flavor(elem)
-    code = get_attr(elem, "code")
-    display_name = get_attr(elem, "displayName")
-    code_system = get_attr(elem, "codeSystem")
-    code_system_name = get_attr(elem, "codeSystemName")
     code_system_version = get_attr(elem, "codeSystemVersion")
-
-    if code_system and not code_system_name:
-        code_system_name = KNOWN_CODE_SYSTEMS.get(code_system)
 
     orig_text_el = find_child(elem, "originalText")
     original_text = get_text(orig_text_el) if orig_text_el is not None else None
     ref_val = get_attr(find_child(orig_text_el, "reference"), "value")
     reference_id = ref_val.lstrip("#") if ref_val else None
 
-    if not display_name and original_text:
-        display_name = original_text
-    if not display_name and reference_id and ref_map:
-        display_name = ref_map.get(reference_id)
+    if "display_name" not in result:
+        resolved = original_text or (ref_map.get(reference_id) if (reference_id and ref_map) else None)
+        if resolved:
+            result["display_name"] = resolved
 
-    translations: List[Dict[str, Any]] = []
-    for trans_el in find_children(elem, "translation"):
-        trans_dict = parse_single_code(trans_el)
-        if trans_dict:
-            translations.append(trans_dict)
+    translations = [
+        trans_dict
+        for trans_el in find_children(elem, "translation")
+        if (trans_dict := parse_single_code(trans_el))
+    ]
 
-    result: Dict[str, Any] = {}
-    if code is not None:
-        result["code"] = code
-    if display_name:
-        result["display_name"] = display_name
-    if code_system:
-        result["code_system"] = code_system
-    if code_system_name:
-        result["code_system_name"] = code_system_name
     if code_system_version:
         result["code_system_version"] = code_system_version
     if original_text:
@@ -112,36 +121,42 @@ def parse_code(
     if null_flavor:
         result["null_flavor"] = null_flavor
 
-    return result if result else None
+    return result or None
 
 
 def parse_single_code(elem: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
     """Helper to parse a single code element without nested translations."""
     if elem is None:
         return None
-    code = get_attr(elem, "code")
-    display_name = get_attr(elem, "displayName")
-    code_system = get_attr(elem, "codeSystem")
-    code_system_name = get_attr(elem, "codeSystemName") or KNOWN_CODE_SYSTEMS.get(code_system or "")
+    return _extract_base_code_fields(elem, allow_empty_code=False) or None
 
-    result: Dict[str, Any] = {}
-    if code:
-        result["code"] = code
-    if display_name:
-        result["display_name"] = display_name
-    if code_system:
-        result["code_system"] = code_system
-    if code_system_name:
-        result["code_system_name"] = code_system_name
-    return result if result else None
+
+def parse_finite_float(s: Any) -> Optional[float]:
+    """Parse s as a finite float (excluding bool/NaN/Inf), or return None."""
+    if s is None or isinstance(s, bool):
+        return None
+    if isinstance(s, (int, float)):
+        fval = float(s)
+        return fval if math.isfinite(fval) else None
+    if not isinstance(s, str):
+        return None
+    s_str = s.strip()
+    if not s_str:
+        return None
+    try:
+        fval = float(s_str)
+    except (ValueError, TypeError):
+        return None
+    return fval if math.isfinite(fval) else None
 
 
 def _parse_pq_bound(bound_el: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
     val = get_attr(bound_el, "value")
     if not val:
         return None
+    parsed = parse_finite_float(val)
     return {
-        "value": float(val.strip()) if is_number(val) else val,
+        "value": parsed if parsed is not None else val,
         "unit": get_attr(bound_el, "unit"),
     }
 
@@ -166,13 +181,13 @@ def parse_value_element(
     xsi_type = get_attr(elem, "type") or elem.attrib.get("{http://www.w3.org/2001/XMLSchema-instance}type")
     xsi_local = xsi_type.lower().split(":")[-1] if xsi_type else ""
 
-    # Check for Physical Quantity (PQ)
     val = get_attr(elem, "value")
     unit = get_attr(elem, "unit")
     if val is not None and (unit is not None or xsi_local == "pq"):
+        parsed = parse_finite_float(val)
         quantity: Dict[str, Any] = {
             "type": "PQ",
-            "value": float(val.strip()) if is_number(val) else val,
+            "value": parsed if parsed is not None else val,
             "unit": unit,
             "formatted": f"{val} {unit}".strip() if unit else str(val),
         }
@@ -180,7 +195,6 @@ def parse_value_element(
             quantity["null_flavor"] = null_flavor
         return quantity
 
-    # Check for Coded Value (CD / CE / CV / CS / SC)
     code = get_attr(elem, "code")
     if code is not None or xsi_local in ("cd", "ce", "cv", "cs", "sc"):
         cd_data = parse_code(elem, ref_map=ref_map)
@@ -188,20 +202,21 @@ def parse_value_element(
             cd_data["type"] = "CD"
             return cd_data
 
-    # Check for string or boolean or numeric value attr
     if val is not None:
         s_val = val.strip()
-        if s_val.lower() in ("true", "false"):
-            return {"type": "BL", "value": s_val.lower() == "true"}
-        if is_number(s_val):
+        s_low = s_val.lower()
+        if s_low in ("true", "false"):
+            return {"type": "BL", "value": s_low == "true"}
+        parsed = parse_finite_float(s_val)
+        if parsed is not None:
+            if "." in s_val or "e" in s_low:
+                return {"type": "NUM", "value": parsed}
             try:
-                num: Any = float(s_val) if ("." in s_val or "e" in s_val.lower()) else int(s_val)
-                return {"type": "NUM", "value": num}
-            except (ValueError, TypeError):
-                return {"type": "ST", "value": val}
+                return {"type": "NUM", "value": int(s_val)}
+            except ValueError:
+                return {"type": "NUM", "value": parsed}
         return {"type": "ST", "value": val}
 
-    # Check for Interval Physical Quantity (IVL_PQ)
     low_el = find_child(elem, "low")
     high_el = find_child(elem, "high")
     if low_el is not None or high_el is not None:
@@ -213,10 +228,8 @@ def parse_value_element(
 
     # Preserve originalText / reference / translations when nullFlavor is present
     if null_flavor:
-        coded = parse_code(elem, ref_map=ref_map)
-        return coded or {"null_flavor": null_flavor}
+        return parse_code(elem, ref_map=ref_map)
 
-    # Fallback to inner text
     inner_text = get_text(elem)
     if inner_text:
         return {"type": "ST", "value": inner_text}
@@ -226,16 +239,4 @@ def parse_value_element(
 
 def is_number(s: Any) -> bool:
     """Check if value is a valid finite numeric value (int or float, excluding bool)."""
-    if s is None or isinstance(s, bool):
-        return False
-    if isinstance(s, (int, float)):
-        return math.isfinite(s)
-    if not isinstance(s, str):
-        return False
-    s_str = s.strip()
-    if not s_str:
-        return False
-    try:
-        return math.isfinite(float(s_str))
-    except (ValueError, TypeError):
-        return False
+    return parse_finite_float(s) is not None

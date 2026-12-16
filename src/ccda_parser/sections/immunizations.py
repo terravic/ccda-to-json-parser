@@ -38,6 +38,28 @@ _REFUSAL_REASON_CODES = frozenset({
 })
 
 
+def _extract_refusal_reason(
+    sub_adm: ET.Element,
+    ref_map: Optional[Mapping[str, str]],
+) -> Optional[Any]:
+    # C-CDA R2.1 2.16.840.1.113883.10.20.22.4.53 stores refusal reason in <code> when <value> is absent
+    refusal_reason = None
+    for rel in find_children(sub_adm, "entryRelationship"):
+        obs = find_child(rel, "observation")
+        if obs is None:
+            continue
+        obs_tids = get_template_ids(obs)
+        obs_code = parse_code(find_child(obs, "code"), ref_map=ref_map)
+        rel_type = get_attr(rel, "typeCode")
+        if (
+            has_template_id(obs_tids, _REFUSAL_REASON_TEMPLATE_OID)
+            or rel_type == "RSON"
+            or (obs_code and obs_code.get("code") in _REFUSAL_REASON_CODES)
+        ):
+            refusal_reason = parse_value_element(find_child(obs, "value"), ref_map=ref_map) or obs_code
+    return refusal_reason
+
+
 def parse_immunizations_section(
     section_el: ET.Element,
     ref_map: Optional[Mapping[str, str]] = None,
@@ -61,28 +83,12 @@ def parse_immunizations_section(
 
         vaccine, lot_number, manufacturer = extract_consumable(sub_adm, ref_map)
 
-        # Refusal reason if refused / negated (C-CDA R2.1 2.16.840.1.113883.10.20.22.4.53 stores reason in <code>)
-        refusal_reason = None
-        for rel in find_children(sub_adm, "entryRelationship"):
-            obs = find_child(rel, "observation")
-            if obs is None:
-                continue
-            obs_tids = get_template_ids(obs)
-            obs_code = parse_code(find_child(obs, "code"), ref_map=ref_map)
-            rel_type = get_attr(rel, "typeCode")
-            if (
-                has_template_id(obs_tids, _REFUSAL_REASON_TEMPLATE_OID)
-                or rel_type == "RSON"
-                or (obs_code and obs_code.get("code") in _REFUSAL_REASON_CODES)
-            ):
-                refusal_reason = parse_value_element(find_child(obs, "value"), ref_map=ref_map) or obs_code
-
         entries.append({
             "vaccine": vaccine,
             "date": parse_effective_time(find_child(sub_adm, "effectiveTime")),
             "status": get_attr(find_child(sub_adm, "statusCode"), "code"),
             "negated": (get_attr(sub_adm, "negationInd") or "").strip().lower() == "true",
-            "refusal_reason": refusal_reason,
+            "refusal_reason": _extract_refusal_reason(sub_adm, ref_map),
             "dose": parse_quantity(find_child(sub_adm, "doseQuantity")),
             "route": parse_code(find_child(sub_adm, "routeCode")),
             "site": parse_code(find_child(sub_adm, "approachSiteCode")),

@@ -61,17 +61,56 @@ def strip_namespaces(elem: ET.Element) -> ET.Element:
     This simplifies element querying when dealing with mixed or prefixed C-CDA namespaces
     (e.g., urn:hl7-org:v3, sdtc, xsi).
     """
+    tag_cache: Dict[str, str] = {}
     for el in elem.iter():
-        if "}" in el.tag:
-            el.tag = el.tag.split("}", 1)[1]  # Strip namespace URI
-        # Clean namespaced attributes without overwriting existing unprefixed attributes
-        if el.attrib and any("}" in key for key in el.attrib):
-            for key in [k for k in el.attrib if "}" in k]:
+        tag = el.tag
+        if "}" in tag:
+            clean_tag = tag_cache.get(tag)
+            if clean_tag is None:
+                clean_tag = tag.split("}", 1)[1]
+                tag_cache[tag] = clean_tag
+            el.tag = clean_tag
+        attrib = el.attrib
+        if not attrib:
+            continue
+        ns_keys = [k for k in attrib if "}" in k]
+        if not ns_keys:
+            continue
+        # Preserve existing unprefixed attributes over namespaced duplicates
+        for key in ns_keys:
+            clean_key = tag_cache.get(key)
+            if clean_key is None:
                 clean_key = key.split("}", 1)[1]
-                val = el.attrib.pop(key)
-                if clean_key not in el.attrib:
-                    el.attrib[clean_key] = val
+                tag_cache[key] = clean_key
+            val = attrib.pop(key)
+            if clean_key not in attrib:
+                attrib[clean_key] = val
     return elem
+
+
+def _load_xml_root(
+    xml_source: Union[str, bytes, os.PathLike, ET.Element],
+    strip_ns: bool,
+    is_file: Optional[bool],
+) -> ET.Element:
+    if isinstance(xml_source, ET.Element):
+        if is_file is True:
+            raise ValueError("Expected a file path when is_file=True, got ET.Element")
+        return copy.deepcopy(xml_source) if strip_ns else xml_source
+    if is_file is True or (isinstance(xml_source, os.PathLike) and is_file is not False):
+        if not isinstance(xml_source, (str, os.PathLike)):
+            raise ValueError(f"Expected file path (str or PathLike), got {type(xml_source)}")
+        return _fromstring_safe(_read_xml_file(xml_source))
+    if isinstance(xml_source, os.PathLike):
+        raise ValueError("Use parse_ccda_file() or is_file=True to parse a file path")
+    if isinstance(xml_source, bytes):
+        return _fromstring_safe(_strip_utf8_bom(xml_source))
+    if isinstance(xml_source, str):
+        clean_str = xml_source.lstrip("\ufeff")
+        if is_file is None and not clean_str.lstrip().startswith("<"):
+            return _fromstring_safe(_read_xml_file(xml_source))
+        return _fromstring_safe(clean_str)
+    raise ValueError(f"Unsupported XML source type: {type(xml_source)}")
 
 
 def parse_xml(
@@ -92,30 +131,9 @@ def parse_xml(
     Returns:
         Root ET.Element of the XML document.
     """
-    if isinstance(xml_source, ET.Element):
-        if is_file is True:
-            raise ValueError("Expected a file path when is_file=True, got ET.Element")
-        root = copy.deepcopy(xml_source) if strip_ns else xml_source
-    elif is_file is True or (isinstance(xml_source, os.PathLike) and is_file is not False):
-        if not isinstance(xml_source, (str, os.PathLike)):
-            raise ValueError(f"Expected file path (str or PathLike), got {type(xml_source)}")
-        root = _fromstring_safe(_read_xml_file(xml_source))
-    elif isinstance(xml_source, os.PathLike):
-        raise ValueError("Use parse_ccda_file() or is_file=True to parse a file path")
-    elif isinstance(xml_source, bytes):
-        root = _fromstring_safe(_strip_utf8_bom(xml_source))
-    elif isinstance(xml_source, str):
-        clean_str = xml_source.lstrip("\ufeff")
-        if is_file is None and not clean_str.lstrip().startswith("<"):
-            root = _fromstring_safe(_read_xml_file(xml_source))
-        else:
-            root = _fromstring_safe(clean_str)
-    else:
-        raise ValueError(f"Unsupported XML source type: {type(xml_source)}")
-
+    root = _load_xml_root(xml_source, strip_ns=strip_ns, is_file=is_file)
     if strip_ns:
         strip_namespaces(root)
-
     return root
 
 
@@ -123,6 +141,8 @@ def find_child(elem: Optional[ET.Element], tag: str) -> Optional[ET.Element]:
     """Find direct child element by local tag name."""
     if elem is None:
         return None
+    if tag.isidentifier():
+        return elem.find(tag)
     for child in elem:
         if child.tag == tag:
             return child
@@ -133,6 +153,8 @@ def find_children(elem: Optional[ET.Element], tag: str) -> List[ET.Element]:
     """Find all direct child elements matching local tag name."""
     if elem is None:
         return []
+    if tag.isidentifier():
+        return elem.findall(tag)
     return [child for child in elem if child.tag == tag]
 
 
@@ -143,9 +165,8 @@ def find_descendant(elem: Optional[ET.Element], path: str) -> Optional[ET.Elemen
     """
     if elem is None:
         return None
-    parts = path.split("/")
-    curr = elem
-    for part in parts:
+    curr: Optional[ET.Element] = elem
+    for part in path.split("/"):
         curr = find_child(curr, part)
         if curr is None:
             return None
@@ -161,22 +182,24 @@ def find_all_descendants(elem: Optional[ET.Element], tag: str) -> List[ET.Elemen
 
 def get_attr(elem: Optional[ET.Element], attr_name: str, default: Optional[str] = None) -> Optional[str]:
     """Safely get attribute value from element."""
-    if elem is None or not elem.attrib:
+    if elem is None:
         return default
-    return elem.attrib.get(attr_name, default)
+    return elem.get(attr_name, default)
 
 
 def get_null_flavor(elem: Optional[ET.Element]) -> Optional[str]:
     """Return nullFlavor attribute value if present."""
     if elem is None:
         return None
-    return elem.attrib.get("nullFlavor")
+    return elem.get("nullFlavor")
 
 
 def get_text(elem: Optional[ET.Element], default: str = "") -> str:
     """Safely extract stripped inner text of an element."""
     if elem is None:
         return default
+    if len(elem) == 0:
+        return (elem.text.strip() if elem.text else "") or default
     return "".join(elem.itertext()).strip() or default
 
 

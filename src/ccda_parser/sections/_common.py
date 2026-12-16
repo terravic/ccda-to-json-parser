@@ -6,9 +6,9 @@ from typing import Any, Dict, List, Mapping, Optional, Tuple
 import xml.etree.ElementTree as ET
 
 from .header import parse_name
-from ..utils.code_utils import is_number, parse_code, parse_value_element
+from ..utils.code_utils import parse_code, parse_finite_float, parse_value_element
 from ..utils.date_utils import parse_effective_time
-from ..utils.narrative_utils import extract_narrative_text, parse_narrative_tables
+from ..utils.narrative_utils import extract_narrative_and_tables
 from ..utils.xml_utils import (
     find_child,
     find_children,
@@ -34,11 +34,15 @@ def parse_section_base(
         "template_ids": get_template_ids(section_el),
     }
     if include_narrative or include_raw_tables:
-        text_el = find_child(section_el, "text")
+        narrative, tables = extract_narrative_and_tables(
+            find_child(section_el, "text"),
+            include_narrative=include_narrative,
+            include_raw_tables=include_raw_tables,
+        )
         if include_narrative:
-            base["narrative"] = extract_narrative_text(text_el)
+            base["narrative"] = narrative
         if include_raw_tables:
-            base["tables"] = parse_narrative_tables(text_el)
+            base["tables"] = tables
     return base
 
 
@@ -48,10 +52,14 @@ def parse_quantity(elem: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
         return None
     val = get_attr(elem, "value")
     unit = get_attr(elem, "unit")
+    parsed_val = parse_finite_float(val)
+    formatted = None
+    if val:
+        formatted = f"{val} {unit}".strip() if unit else val
     return {
-        "value": float(val.strip()) if is_number(val) else val,
+        "value": parsed_val if parsed_val is not None else val,
         "unit": unit,
-        "formatted": (f"{val} {unit}".strip() if unit else val) if val else None,
+        "formatted": formatted,
     }
 
 
@@ -95,7 +103,9 @@ def extract_performers(elem: ET.Element) -> List[Dict[str, Any]]:
         if assign_el is None:
             continue
         person = find_child(assign_el, "assignedPerson")
-        full_name = parse_name(find_child(person, "name")).get("full_name") or None if person is not None else None
+        full_name = None
+        if person is not None:
+            full_name = parse_name(find_child(person, "name")).get("full_name") or None
         performers.append({
             "name": full_name,
             "role": parse_code(find_child(assign_el, "code")),
@@ -196,30 +206,31 @@ def parse_panel_section(
 
     for entry_el in find_children(section_el, "entry"):
         organizer_el = find_child(entry_el, "organizer")
-        if organizer_el is not None:
-            org_code = parse_code(find_child(organizer_el, "code"))
-            org_time = parse_effective_time(find_child(organizer_el, "effectiveTime"))
-            panel_items: List[Dict[str, Any]] = []
-            for comp in find_children(organizer_el, "component"):
-                obs = find_child(comp, "observation")
-                if obs is None:
-                    continue
-                item = parse_panel_observation(obs, concept_key, org_time, ref_map)
-                panel_items.append(item)
-                flat_items.append(item)
-
-            panels.append({
-                "panel_name": org_code.get("display_name") if org_code else default_panel_name,
-                "panel_code": org_code,
-                "date": org_time,
-                "status": get_attr(find_child(organizer_el, "statusCode"), "code"),
-                items_key: panel_items,
-                "ids": get_ids(organizer_el),
-            })
-        else:
+        if organizer_el is None:
             obs = find_child(entry_el, "observation")
             if obs is not None:
                 flat_items.append(parse_panel_observation(obs, concept_key, None, ref_map))
+            continue
+
+        org_code = parse_code(find_child(organizer_el, "code"))
+        org_time = parse_effective_time(find_child(organizer_el, "effectiveTime"))
+        panel_items: List[Dict[str, Any]] = []
+        for comp in find_children(organizer_el, "component"):
+            obs = find_child(comp, "observation")
+            if obs is None:
+                continue
+            item = parse_panel_observation(obs, concept_key, org_time, ref_map)
+            panel_items.append(item)
+            flat_items.append(item)
+
+        panels.append({
+            "panel_name": org_code.get("display_name") if org_code else default_panel_name,
+            "panel_code": org_code,
+            "date": org_time,
+            "status": get_attr(find_child(organizer_el, "statusCode"), "code"),
+            items_key: panel_items,
+            "ids": get_ids(organizer_el),
+        })
 
     base["panels"] = panels
     base[items_key] = flat_items

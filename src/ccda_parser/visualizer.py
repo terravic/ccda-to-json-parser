@@ -16,7 +16,9 @@ specifications defined in DESIGN.md:
   scroll position, active tabs, SVG pan/zoom, or 3D camera orientation.
 """
 
+from dataclasses import dataclass
 import html
+import itertools
 import json
 import math
 import os
@@ -24,7 +26,7 @@ import re
 import subprocess
 import sys
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .dashboard_spec import MAPPING_SECTIONS, MOLECULAR_LIBRARY, VOCABULARY_REGISTRY
 from .parser import (
@@ -33,6 +35,12 @@ from .parser import (
     collect_panel_items,
     collect_section_items,
     parse_ccda,
+)
+from .utils.code_utils import (
+    PLACEHOLDER_DOC_CODE,
+    SNOMED_CT_OID,
+    US_REALM_HEADER_OID,
+    parse_finite_float,
 )
 from .utils.date_utils import is_valid_iso_date_or_ts as _is_iso_date_or_ts
 from .utils.xml_utils import CCDA_FILE_EXTENSIONS, has_template_id
@@ -57,7 +65,6 @@ _COLOR_EMERALD = "#059669"
 _COLOR_CRIMSON = "#E11D48"
 
 _ABNORMAL_INTERP_CODES = frozenset({"H", "HH", "L", "LL", "A", "AA"})
-_US_REALM_HEADER_OID = "2.16.840.1.113883.10.20.22.1.1"
 _HEATMAP_ROWS: Tuple[str, ...] = (
     "Header",
     "Allergies",
@@ -68,8 +75,13 @@ _HEATMAP_ROWS: Tuple[str, ...] = (
     "Immunizations",
     "Procedures & Visits",
 )
-_VOCAB_KEYS: Tuple[str, ...] = ("loinc", "snomed", "rxnorm", "icd10", "cvx", "cpt", "ucum")
+_VOCAB_KEYS: Tuple[str, ...] = tuple(reg["key"] for reg in VOCABULARY_REGISTRY)
 _RX_MOL_ALIAS: Dict[str, str] = {"259255": "617314"}  # Atorvastatin RxNorm variant -> canonical 3D structure
+_HUB_PROBLEMS = "hub_problems"
+_HUB_MEDS = "hub_meds"
+_HUB_ALLERGIES = "hub_allergies"
+_HUB_VITALS_LABS = "hub_vitals_labs"
+_HUB_PROCS_IMM = "hub_procs_imm"
 
 _CLINICAL_LABEL_STRIP_RE = re.compile(r"\s*\[.*?\]|\s+in\s+(Blood|Serum|Plasma|Arterial blood).*$")
 _CLINICAL_LABEL_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
@@ -93,6 +105,7 @@ _CLINICAL_LABEL_REPLACEMENTS: Tuple[Tuple[str, str], ...] = (
 
 _GSETTINGS_THEME_CACHE: Dict[Tuple[str, str, str], Tuple[float, Optional[str]]] = {}
 _GSETTINGS_CACHE_TTL_SEC = 30.0
+_GSETTINGS_CACHE_MAX_SIZE = 16
 _GSETTINGS_THEME_CMDS: Tuple[List[str], ...] = (
     ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
     ["gsettings", "get", "org.gnome.desktop.interface", "gtk-theme"],
@@ -115,10 +128,11 @@ def _detect_kde_theme() -> Optional[str]:
         with open(kde_cfg, "r", encoding="utf-8", errors="ignore") as kf:
             for line in kf:
                 stripped = line.strip()
-                if stripped.startswith("ColorScheme="):
-                    detected = _parse_theme_keyword(stripped.split("=", 1)[1])
-                    if detected:
-                        return detected
+                if not stripped.startswith("ColorScheme="):
+                    continue
+                detected = _parse_theme_keyword(stripped.split("=", 1)[1])
+                if detected:
+                    return detected
     except OSError:
         return None
     return None
@@ -136,20 +150,27 @@ def _detect_gsettings_theme() -> Optional[str]:
     now = time.monotonic()
     cached = _GSETTINGS_THEME_CACHE.get(session_key)
     if cached and (now - cached[0]) < _GSETTINGS_CACHE_TTL_SEC:
-        return cached[1] if cached[1] in ("dark", "light") else None
+        return cached[1]
 
     detected: Optional[str] = None
     for cmd in _GSETTINGS_THEME_CMDS:
         try:
             res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
-            if res.returncode == 0:
-                detected = _parse_theme_keyword(res.stdout)
-                if detected:
-                    break
         except Exception:
-            pass
+            continue
+        if res.returncode == 0:
+            detected = _parse_theme_keyword(res.stdout)
+            if detected:
+                break
+
+    if len(_GSETTINGS_THEME_CACHE) >= _GSETTINGS_CACHE_MAX_SIZE:
+        expired = [k for k, (ts, _) in _GSETTINGS_THEME_CACHE.items() if (now - ts) >= _GSETTINGS_CACHE_TTL_SEC]
+        for k in expired:
+            _GSETTINGS_THEME_CACHE.pop(k, None)
+        if len(_GSETTINGS_THEME_CACHE) >= _GSETTINGS_CACHE_MAX_SIZE:
+            _GSETTINGS_THEME_CACHE.clear()
     _GSETTINGS_THEME_CACHE[session_key] = (now, detected)
-    return detected if detected in ("dark", "light") else None
+    return detected
 
 
 def detect_host_system_theme() -> str:
@@ -243,18 +264,71 @@ def _format_observation_value(val_d: Any, missing_label: str) -> str:
     return missing_label
 
 
-def _build_terminology_heatmap(
-    doc_type: Dict[str, Any],
-    allergies_list: List[Dict[str, Any]],
-    meds_list: List[Dict[str, Any]],
-    problems_list: List[Dict[str, Any]],
-    vitals_measurements: List[Dict[str, Any]],
-    labs_list: List[Dict[str, Any]],
-    imm_list: List[Dict[str, Any]],
-    proc_list: List[Dict[str, Any]],
-    enc_list: List[Dict[str, Any]],
-    social_list: List[Dict[str, Any]],
-) -> Tuple[List[Dict[str, Any]], Dict[str, Any], int, List[str]]:
+def _extract_date_point(eff_time: Any, default: str = "-") -> str:
+    if isinstance(eff_time, dict):
+        return str(eff_time.get("low") or default)
+    return str(eff_time) if eff_time else default
+
+
+def _extract_allergy_summary(allergy: Dict[str, Any]) -> Tuple[List[str], List[str], str]:
+    sub = allergy.get("substance") or {}
+    nf = sub.get("null_flavor")
+    rxs = allergy.get("reactions") or []
+    rx_names = [
+        name
+        for r in rxs
+        if (name := (r.get("reaction") or {}).get("display_name"))
+    ]
+    sev_names = [
+        name
+        for r in rxs
+        if (name := (r.get("severity") or {}).get("display_name"))
+    ]
+    top_sev = allergy.get("severity")
+    if not sev_names and isinstance(top_sev, dict) and top_sev.get("display_name"):
+        sev_names.append(top_sev["display_name"])
+
+    sev_low = ", ".join(sev_names).lower()
+    if "severe" in sev_low or any("anaphylaxis" in name.lower() for name in rx_names):
+        state = "critical"
+    elif "moderate" in sev_low or nf:
+        state = "warning"
+    else:
+        state = "nominal"
+    return rx_names, sev_names, state
+
+
+@dataclass(frozen=True)
+class _DocumentContext:
+    meta: Dict[str, Any]
+    patient: Dict[str, Any]
+    summary: Dict[str, Any]
+    sections: Dict[str, Any]
+    filename: str
+    patient_name: str
+    dob: str
+    gender: str
+    primary_mrn: str
+    doc_title: str
+    doc_date: str
+    doc_id_obj: Dict[str, Any]
+    doc_id: str
+    doc_type: Dict[str, Any]
+    doc_loinc: str
+    doc_loinc_name: str
+    template_ids: List[str]
+    allergies: List[Dict[str, Any]]
+    medications: List[Dict[str, Any]]
+    problems: List[Dict[str, Any]]
+    vitals: List[Dict[str, Any]]
+    labs: List[Dict[str, Any]]
+    immunizations: List[Dict[str, Any]]
+    encounters: List[Dict[str, Any]]
+    procedures: List[Dict[str, Any]]
+    social_history: List[Dict[str, Any]]
+
+
+def _build_terminology_heatmap(ctx: _DocumentContext) -> Tuple[List[Dict[str, Any]], Dict[str, Any], int, List[str]]:
     matrix_codes: Dict[str, Dict[str, List[str]]] = {
         row: {vk: [] for vk in _VOCAB_KEYS} for row in _HEATMAP_ROWS
     }
@@ -265,10 +339,10 @@ def _build_terminology_heatmap(
             return
         matrix_codes[row_label][vkey].append(f"{code_val} ({disp})" if disp else str(code_val))
 
-    if doc_type.get("code") and doc_type.get("code") != "00000-0":
-        record_code("Header", "loinc", doc_type.get("code"), doc_type.get("display_name") or "Document Type")
+    if ctx.doc_type.get("code") and ctx.doc_type.get("code") != PLACEHOLDER_DOC_CODE:
+        record_code("Header", "loinc", ctx.doc_type.get("code"), ctx.doc_type.get("display_name") or "Document Type")
 
-    for allergy in allergies_list:
+    for allergy in ctx.allergies:
         sub = allergy.get("substance") or {}
         if sub.get("null_flavor"):
             null_flavor_events.append(f"Allergy substance nullFlavor={sub.get('null_flavor')}")
@@ -282,7 +356,7 @@ def _build_terminology_heatmap(
         if atype.get("code") and atype.get("code") != "ASSERTION":
             atype_cs = (atype.get("code_system_name") or "").upper()
             atype_oid = atype.get("code_system") or ""
-            if "SNOMED" in atype_cs or atype_oid == "2.16.840.1.113883.6.96" or not (atype_cs or atype_oid):
+            if "SNOMED" in atype_cs or atype_oid == SNOMED_CT_OID or not (atype_cs or atype_oid):
                 record_code("Allergies", "snomed", atype.get("code"), atype.get("display_name") or "Allergy Type")
 
         sev_top = allergy.get("severity")
@@ -295,7 +369,7 @@ def _build_terminology_heatmap(
             sev = rx.get("severity") or {}
             record_code("Allergies", "snomed", sev.get("code"), sev.get("display_name") or "Severity")
 
-    for med_entry in meds_list:
+    for med_entry in ctx.medications:
         med = med_entry.get("medication") or {}
         if med.get("null_flavor"):
             null_flavor_events.append(f"Medication code nullFlavor={med.get('null_flavor')}")
@@ -303,7 +377,7 @@ def _build_terminology_heatmap(
 
         dose = med_entry.get("dose") or {}
         dose_val = dose.get("value")
-        if dose_val is not None and (isinstance(dose_val, bool) or not isinstance(dose_val, (int, float))):
+        if dose_val is not None and parse_finite_float(dose_val) is None:
             null_flavor_events.append(f"Non-numeric doseQuantity coerced safely: '{dose.get('formatted')}'")
         if dose.get("unit"):
             record_code("Medications", "ucum", str(dose.get("unit")), "Dose Unit")
@@ -311,13 +385,13 @@ def _build_terminology_heatmap(
         ind = med_entry.get("indication") or {}
         record_code("Medications", "snomed", ind.get("code"), ind.get("display_name") or "Indication")
 
-    for prob_entry in problems_list:
+    for prob_entry in ctx.problems:
         prob = _extract_problem_concept(prob_entry)
         record_code("Problems", "snomed", prob.get("code"), prob.get("display_name") or "Condition")
         for tr in prob.get("translations") or []:
             record_code("Problems", "icd10", tr.get("code"), tr.get("display_name") or "Diagnosis Crosswalk")
 
-    for vital in vitals_measurements:
+    for vital in ctx.vitals:
         vs = vital.get("vital_sign") or {}
         if not vs.get("code"):
             null_flavor_events.append("Vital sign observation missing LOINC code")
@@ -327,7 +401,7 @@ def _build_terminology_heatmap(
         if val_obj.get("unit"):
             record_code("Vital Signs", "ucum", str(val_obj.get("unit")), "Vital Unit")
 
-    for lab in labs_list:
+    for lab in ctx.labs:
         test = lab.get("test") or {}
         record_code("Lab Results", "loinc", test.get("code"), test.get("display_name") or "Lab Assay")
         val_obj = lab.get("value")
@@ -336,11 +410,11 @@ def _build_terminology_heatmap(
         elif isinstance(val_obj, dict) and val_obj.get("unit"):
             record_code("Lab Results", "ucum", str(val_obj.get("unit")), "Assay Unit")
 
-    for imm in imm_list:
+    for imm in ctx.immunizations:
         vax = imm.get("vaccine") or imm.get("medication") or {}
         record_code("Immunizations", "cvx", vax.get("code"), vax.get("display_name") or "Vaccine")
 
-    for proc_entry in proc_list:
+    for proc_entry in ctx.procedures:
         proc = proc_entry.get("procedure") or {}
         pcode = proc.get("code")
         if pcode:
@@ -350,11 +424,11 @@ def _build_terminology_heatmap(
         tsite = proc_entry.get("target_site") or {}
         record_code("Procedures & Visits", "snomed", tsite.get("code"), tsite.get("display_name") or "Target Site")
 
-    for enc in enc_list:
+    for enc in ctx.encounters:
         ec = _extract_encounter_concept(enc)
         record_code("Procedures & Visits", "cpt", ec.get("code"), ec.get("display_name") or "Encounter")
 
-    for social in social_list:
+    for social in ctx.social_history:
         obs = social.get("observation") or {}
         record_code("Header", "loinc", obs.get("code"), obs.get("display_name") or "Social Observation")
         sval = social.get("value") or {}
@@ -396,59 +470,50 @@ def _build_terminology_heatmap(
 
 
 def _build_validation_records(
-    template_ids: List[str],
-    doc_loinc: str,
-    doc_loinc_name: str,
-    doc_date: str,
-    patient: Dict[str, Any],
-    summary: Dict[str, Any],
-    patient_name: str,
-    dob: str,
-    gender: str,
-    section_count: int,
+    ctx: _DocumentContext,
     null_flavor_events: List[str],
 ) -> Tuple[List[Dict[str, str]], int, int, str]:
-    has_us_realm = has_template_id(template_ids, _US_REALM_HEADER_OID)
-    valid_doc_code = bool(doc_loinc and doc_loinc not in ("Unspecified", "00000-0"))
-    valid_eff_time = _is_iso_date_or_ts(doc_date)
-    valid_dob = _is_iso_date_or_ts(dob)
-    valid_gender = bool((patient.get("gender") or {}).get("code") or (summary.get("gender") or "").strip())
+    has_us_realm = has_template_id(ctx.template_ids, US_REALM_HEADER_OID)
+    valid_doc_code = bool(ctx.doc_loinc and ctx.doc_loinc not in ("Unspecified", PLACEHOLDER_DOC_CODE))
+    valid_eff_time = _is_iso_date_or_ts(ctx.doc_date)
+    valid_dob = _is_iso_date_or_ts(ctx.dob)
+    valid_gender = bool((ctx.patient.get("gender") or {}).get("code") or (ctx.summary.get("gender") or "").strip())
 
     validation_records = [
         {
             "check": "US Realm Header Template",
-            "xpath": f"/ClinicalDocument/templateId[@root='{_US_REALM_HEADER_OID}']",
+            "xpath": f"/ClinicalDocument/templateId[@root='{US_REALM_HEADER_OID}']",
             "status": "PASS" if has_us_realm else "WARN",
             "detail": (
-                f"Verified ({', '.join(template_ids[:2])})"
+                f"Verified ({', '.join(ctx.template_ids[:2])})"
                 if has_us_realm
-                else f"Non-standard template ({', '.join(template_ids) or 'None'})"
+                else f"Non-standard template ({', '.join(ctx.template_ids) or 'None'})"
             ),
         },
         {
             "check": "LOINC Document Type Code",
             "xpath": "/ClinicalDocument/code/@code",
             "status": "PASS" if valid_doc_code else "WARN",
-            "detail": f"{doc_loinc} - {doc_loinc_name}" if valid_doc_code else f"Unregistered code '{doc_loinc}'",
+            "detail": f"{ctx.doc_loinc} - {ctx.doc_loinc_name}" if valid_doc_code else f"Unregistered code '{ctx.doc_loinc}'",
         },
         {
             "check": "Effective Timestamp (ISO-8601)",
             "xpath": "/ClinicalDocument/effectiveTime/@value",
             "status": "PASS" if valid_eff_time else "CRITICAL",
-            "detail": doc_date if valid_eff_time else f"Malformed HL7 TS preserved: {doc_date}",
+            "detail": ctx.doc_date if valid_eff_time else f"Malformed HL7 TS preserved: {ctx.doc_date}",
         },
         {
             "check": "Patient Identity & Birth Date",
             "xpath": "/ClinicalDocument/recordTarget/patientRole/patient",
             "status": "PASS" if (valid_dob and valid_gender) else "WARN",
-            "detail": f"{patient_name} | DOB: {dob} | Gender: {gender}",
+            "detail": f"{ctx.patient_name} | DOB: {ctx.dob} | Gender: {ctx.gender}",
         },
         {
             "check": "NullFlavor & Coercion Guards",
             "xpath": "//structuredBody/component/section/entry",
             "status": "PASS" if not null_flavor_events else "WARN",
             "detail": (
-                f"0 nullFlavor exceptions across {section_count} sections"
+                f"0 nullFlavor exceptions across {len(ctx.sections)} sections"
                 if not null_flavor_events
                 else f"{len(null_flavor_events)} fallback(s): {'; '.join(null_flavor_events[:2])}"
             ),
@@ -466,23 +531,17 @@ def _build_validation_records(
     return validation_records, warn_count, crit_count, overall
 
 
-def _build_provenance_records(
-    meta: Dict[str, Any],
-    doc_title: str,
-    doc_id_obj: Dict[str, Any],
-    doc_id: str,
-    doc_date: str,
-) -> List[Dict[str, str]]:
+def _build_provenance_records(ctx: _DocumentContext) -> List[Dict[str, str]]:
     provenance_records: List[Dict[str, str]] = [
         {
             "role": "Document Instance",
-            "actor": doc_title,
-            "identifier": f"{doc_id_obj.get('root', 'OID')} :: {doc_id}",
-            "timestamp": doc_date,
+            "actor": ctx.doc_title,
+            "identifier": f"{ctx.doc_id_obj.get('root', 'OID')} :: {ctx.doc_id}",
+            "timestamp": ctx.doc_date,
             "xpath": "ClinicalDocument/id",
         }
     ]
-    for idx, auth in enumerate(meta.get("authors") or []):
+    for idx, auth in enumerate(ctx.meta.get("authors") or []):
         person_name = (auth.get("person") or {}).get("full_name") or "Assigned Author"
         org_name = (auth.get("organization") or {}).get("name") or ""
         npi = next(
@@ -493,11 +552,11 @@ def _build_provenance_records(
             "role": f"Author #{idx + 1}",
             "actor": f"{person_name} ({org_name})" if org_name else person_name,
             "identifier": npi,
-            "timestamp": auth.get("time") or doc_date,
+            "timestamp": auth.get("time") or ctx.doc_date,
             "xpath": f"ClinicalDocument/author[{idx + 1}]/assignedAuthor",
         })
 
-    cust = meta.get("custodian") or {}
+    cust = ctx.meta.get("custodian") or {}
     if cust.get("name"):
         cust_ids = cust.get("ids") or []
         cust_id = (cust_ids[0].get("root") if cust_ids else None) or "Custodian OID"
@@ -505,14 +564,13 @@ def _build_provenance_records(
             "role": "Legal Custodian",
             "actor": cust.get("name", ""),
             "identifier": cust_id,
-            "timestamp": doc_date,
+            "timestamp": ctx.doc_date,
             "xpath": "ClinicalDocument/custodian/assignedCustodian",
         })
 
-    enc_hdr = meta.get("encompassing_encounter") or {}
+    enc_hdr = ctx.meta.get("encompassing_encounter") or {}
     if enc_hdr.get("location_name") or enc_hdr.get("code"):
-        enc_eff = enc_hdr.get("effective_time")
-        enc_time = (enc_eff.get("low") if isinstance(enc_eff, dict) else enc_eff) or doc_date
+        enc_time = _extract_date_point(enc_hdr.get("effective_time"), default=ctx.doc_date)
         enc_ids = enc_hdr.get("ids") or []
         enc_ext = (
             (enc_ids[0].get("extension") if enc_ids else None)
@@ -529,11 +587,7 @@ def _build_provenance_records(
     return provenance_records
 
 
-def _build_quantitative_metrics(
-    vitals_measurements: List[Dict[str, Any]],
-    labs_list: List[Dict[str, Any]],
-    doc_date: str,
-) -> List[Dict[str, Any]]:
+def _build_quantitative_metrics(ctx: _DocumentContext) -> List[Dict[str, Any]]:
     quantitative_metrics: List[Dict[str, Any]] = []
 
     def add_quant_item(
@@ -548,9 +602,9 @@ def _build_quantitative_metrics(
         if not isinstance(val_obj, dict):
             return
         raw_v = val_obj.get("value")
-        if isinstance(raw_v, bool) or not isinstance(raw_v, (int, float)):
+        num_v = parse_finite_float(raw_v) if not isinstance(raw_v, str) else None
+        if num_v is None:
             return
-        num_v = float(raw_v)
         unit = str(val_obj.get("unit") or "")
 
         ref_low: Optional[float] = None
@@ -558,10 +612,10 @@ def _build_quantitative_metrics(
         if isinstance(ref_obj, dict):
             low_d = ref_obj.get("low")
             high_d = ref_obj.get("high")
-            if isinstance(low_d, dict) and isinstance(low_d.get("value"), (int, float)) and not isinstance(low_d.get("value"), bool):
-                ref_low = float(low_d["value"])
-            if isinstance(high_d, dict) and isinstance(high_d.get("value"), (int, float)) and not isinstance(high_d.get("value"), bool):
-                ref_high = float(high_d["value"])
+            if isinstance(low_d, dict) and not isinstance(low_d.get("value"), str):
+                ref_low = parse_finite_float(low_d.get("value"))
+            if isinstance(high_d, dict) and not isinstance(high_d.get("value"), str):
+                ref_high = parse_finite_float(high_d.get("value"))
 
         if ref_low is None and ref_high is None and code in DEFAULT_VITAL_RANGES:
             lo, hi = DEFAULT_VITAL_RANGES[code]
@@ -597,14 +651,14 @@ def _build_quantitative_metrics(
             "ref_high": ref_high,
             "state": state,
             "norm_pct": norm_pct,
-            "date": date_str or doc_date,
+            "date": date_str or ctx.doc_date,
         })
 
-    for vital in vitals_measurements:
+    for vital in ctx.vitals:
         vs = vital.get("vital_sign") or {}
         vcode = vs.get("code") or ""
         # Skip raw height/weight if many vitals exist so physiological ratios remain comparable, unless sparse
-        if vcode in ("8302-2", "29463-7") and len(vitals_measurements) > 5:
+        if vcode in ("8302-2", "29463-7") and len(ctx.vitals) > 5:
             continue
         add_quant_item(
             vs.get("display_name") or "Vital Sign (Uncoded)",
@@ -616,7 +670,7 @@ def _build_quantitative_metrics(
             "Vital",
         )
 
-    for lab in labs_list:
+    for lab in ctx.labs:
         test = lab.get("test") or {}
         add_quant_item(
             test.get("display_name") or "Lab Assay",
@@ -630,258 +684,272 @@ def _build_quantitative_metrics(
     return quantitative_metrics
 
 
-def _build_relationship_graph(
-    patient_name: str,
-    primary_mrn: str,
-    dob: str,
-    gender: str,
-    filename: str,
-    doc_date: str,
-    problems_list: List[Dict[str, Any]],
-    meds_list: List[Dict[str, Any]],
-    allergies_list: List[Dict[str, Any]],
-    vitals_measurements: List[Dict[str, Any]],
-    labs_list: List[Dict[str, Any]],
-    proc_list: List[Dict[str, Any]],
-    imm_list: List[Dict[str, Any]],
-    enc_list: List[Dict[str, Any]],
-) -> Dict[str, List[Dict[str, Any]]]:
+def _make_graph_leaf_node(
+    nid: str,
+    label: str,
+    sublabel: str,
+    category: str,
+    state: str,
+    color: str,
+    cx: float,
+    cy: float,
+    detail: str,
+) -> Dict[str, Any]:
+    return {
+        "id": nid,
+        "label": label,
+        "sublabel": sublabel,
+        "category": category,
+        "state": state,
+        "color": color,
+        "ring": 2,
+        "x": cx,
+        "y": cy,
+        "detail": detail,
+    }
+
+
+def _leaf_problem(
+    hid: str, nid: str, cx: float, cy: float, item: Dict[str, Any],
+    doc_date: str, problem_node_by_code: Dict[str, str],
+    nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]],
+) -> None:
+    prob = _extract_problem_concept(item)
+    lbl = prob.get("display_name") or "Condition"
+    pcode = prob.get("code") or "Uncoded"
+    trs = prob.get("translations") or []
+    icd = trs[0].get("code") if trs else None
+    if prob.get("code"):
+        problem_node_by_code[str(prob["code"])] = nid
+    nodes.append(_make_graph_leaf_node(
+        nid,
+        _clean_clinical_label(lbl, max_len=24),
+        f"ICD-10 {icd}" if icd else f"SNOMED {pcode}",
+        "problem",
+        "specialized",
+        _COLOR_INDIGO,
+        cx,
+        cy,
+        f"Condition: {lbl} | SNOMED: {pcode}" + (f" | ICD-10-CM: {icd}" if icd else ""),
+    ))
+    edges.append({"source": hid, "target": nid, "color": _COLOR_INDIGO, "kind": "DIAGNOSIS"})
+
+
+def _leaf_medication(
+    hid: str, nid: str, cx: float, cy: float, item: Dict[str, Any],
+    doc_date: str, problem_node_by_code: Dict[str, str],
+    nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]],
+) -> None:
+    med = item.get("medication") or {}
+    nf = med.get("null_flavor")
+    lbl = med.get("display_name") or (f"Uncoded ({nf})" if nf else "Medication Entry")
+    mcode = med.get("code") or nf or "N/A"
+    dose_fmt = (item.get("dose") or {}).get("formatted") or ""
+    state = "warning" if nf else "nominal"
+    col = _COLOR_AMBER if nf else _COLOR_TEAL
+    short_lbl = _clean_clinical_label(lbl, max_len=22) if nf else lbl.split(" ")[0][:20]
+    nodes.append(_make_graph_leaf_node(
+        nid,
+        short_lbl,
+        f"RxNorm {mcode}" if med.get("code") else f"nullFlavor {mcode}",
+        "medication",
+        state,
+        col,
+        cx,
+        cy,
+        f"Medication: {lbl} | Dose: {dose_fmt or 'Unspecified'} | Code: {mcode}",
+    ))
+    edges.append({"source": hid, "target": nid, "color": col, "kind": "PRESCRIBED"})
+    ind_code = str((item.get("indication") or {}).get("code") or "")
+    if ind_code and ind_code in problem_node_by_code:
+        edges.append({
+            "source": nid,
+            "target": problem_node_by_code[ind_code],
+            "color": _COLOR_EMERALD,
+            "kind": "INDICATED_FOR",
+        })
+
+
+def _leaf_allergy(
+    hid: str, nid: str, cx: float, cy: float, item: Dict[str, Any],
+    doc_date: str, problem_node_by_code: Dict[str, str],
+    nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]],
+) -> None:
+    sub = item.get("substance") or {}
+    nf = sub.get("null_flavor")
+    lbl = sub.get("display_name") or (f"nullFlavor {nf}" if nf else "Allergen")
+    rx_names, sev_names, allergy_state = _extract_allergy_summary(item)
+    rx_txt = rx_names[0] if rx_names else ""
+    sev_txt = sev_names[0] if sev_names else ""
+    if allergy_state == "critical":
+        state, col = "critical", _COLOR_CRIMSON
+    elif allergy_state == "warning":
+        state, col = "warning", _COLOR_AMBER
+    else:
+        state, col = "warning", _COLOR_TEAL
+    nodes.append(_make_graph_leaf_node(
+        nid,
+        _clean_clinical_label(lbl, max_len=22),
+        sev_txt or rx_txt or "Active Alert",
+        "allergy",
+        state,
+        col,
+        cx,
+        cy,
+        f"Allergen: {lbl} | Reaction: {rx_txt or 'N/A'} | Severity: {sev_txt or 'Unspecified'}",
+    ))
+    edges.append({"source": hid, "target": nid, "color": col, "kind": "INTOLERANCE"})
+
+
+def _leaf_vital_or_lab(
+    hid: str, nid: str, cx: float, cy: float, item: Dict[str, Any],
+    doc_date: str, problem_node_by_code: Dict[str, str],
+    nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]],
+) -> None:
+    is_lab = "test" in item
+    concept = (item.get("test") if is_lab else item.get("vital_sign")) or {}
+    lbl = concept.get("display_name") or ("Lab Result" if is_lab else "Vital Sign")
+    val_raw = item.get("value")
+    v_fmt = _format_observation_value(val_raw, "null value")
+    interp = ((item.get("interpretation") or {}).get("code") or "").upper()
+    if interp in _ABNORMAL_INTERP_CODES:
+        state, col = "critical", _COLOR_CRIMSON
+    elif not val_raw:
+        state, col = "warning", _COLOR_AMBER
+    else:
+        state, col = "passing", _COLOR_EMERALD
+    val_detail = "No value" if v_fmt == "null value" else v_fmt
+    nodes.append(_make_graph_leaf_node(
+        nid,
+        _clean_clinical_label(lbl, max_len=22),
+        v_fmt,
+        "observation",
+        state,
+        col,
+        cx,
+        cy,
+        f"{lbl} ({concept.get('code') or 'Uncoded'}): {val_detail} [{interp or 'Nominal'}]",
+    ))
+    edges.append({"source": hid, "target": nid, "color": col, "kind": "OBSERVED"})
+
+
+def _leaf_proc_or_imm(
+    hid: str, nid: str, cx: float, cy: float, item: Dict[str, Any],
+    doc_date: str, problem_node_by_code: Dict[str, str],
+    nodes: List[Dict[str, Any]], edges: List[Dict[str, Any]],
+) -> None:
+    concept = (
+        item.get("procedure")
+        or item.get("vaccine")
+        or item.get("medication")
+        or _extract_encounter_concept(item)
+    )
+    lbl = concept.get("display_name") or "Clinical Visit"
+    ccode = concept.get("code") or "-"
+    csys = concept.get("code_system_name") or "CPT"
+    col = _COLOR_EMERALD if "vaccine" in item else _COLOR_INDIGO
+    nodes.append(_make_graph_leaf_node(
+        nid,
+        _clean_clinical_label(lbl, max_len=22),
+        f"{csys} {ccode}",
+        "procedure",
+        "passing",
+        col,
+        cx,
+        cy,
+        f"{lbl} | {csys}: {ccode} | Date: {item.get('date') or doc_date}",
+    ))
+    edges.append({"source": hid, "target": nid, "color": col, "kind": "PERFORMED"})
+
+
+_GRAPH_LEAF_BUILDERS: Dict[str, Callable[..., None]] = {
+    _HUB_PROBLEMS: _leaf_problem,
+    _HUB_MEDS: _leaf_medication,
+    _HUB_ALLERGIES: _leaf_allergy,
+    _HUB_VITALS_LABS: _leaf_vital_or_lab,
+    _HUB_PROCS_IMM: _leaf_proc_or_imm,
+}
+
+
+def _build_relationship_graph(ctx: _DocumentContext) -> Dict[str, List[Dict[str, Any]]]:
     nodes: List[Dict[str, Any]] = [{
         "id": "patient_root",
-        "label": patient_name,
-        "sublabel": _format_mrn_badge(primary_mrn),
+        "label": ctx.patient_name,
+        "sublabel": _format_mrn_badge(ctx.primary_mrn),
         "category": "patient",
         "state": "nominal",
         "color": _COLOR_TEAL,
         "ring": 0,
         "x": 0.0,
         "y": 0.0,
-        "detail": f"{patient_name} | DOB: {dob} | Sex: {gender} | Source: {filename}",
+        "detail": f"{ctx.patient_name} | DOB: {ctx.dob} | Sex: {ctx.gender} | Source: {ctx.filename}",
     }]
     edges: List[Dict[str, Any]] = []
 
     domain_defs = (
-        ("hub_problems", "Problems", problems_list, _COLOR_INDIGO),
-        ("hub_meds", "Medications", meds_list, _COLOR_TEAL),
-        ("hub_allergies", "Allergies", allergies_list, _COLOR_CRIMSON),
-        ("hub_vitals_labs", "Vitals & Labs", vitals_measurements + labs_list, _COLOR_EMERALD),
-        ("hub_procs_imm", "Procedures & Vaccines", proc_list + imm_list + enc_list, _COLOR_INDIGO),
+        (_HUB_PROBLEMS, "Problems", (ctx.problems,), _COLOR_INDIGO),
+        (_HUB_MEDS, "Medications", (ctx.medications,), _COLOR_TEAL),
+        (_HUB_ALLERGIES, "Allergies", (ctx.allergies,), _COLOR_CRIMSON),
+        (_HUB_VITALS_LABS, "Vitals & Labs", (ctx.vitals, ctx.labs), _COLOR_EMERALD),
+        (_HUB_PROCS_IMM, "Procedures & Vaccines", (ctx.procedures, ctx.immunizations, ctx.encounters), _COLOR_INDIGO),
     )
-    active_hubs = [(hid, hlabel, hitems, hcol) for (hid, hlabel, hitems, hcol) in domain_defs if hitems]
+    active_hubs = [
+        (hid, hlabel, groups, total, hcol)
+        for (hid, hlabel, groups, hcol) in domain_defs
+        if (total := sum(len(g) for g in groups)) > 0
+    ]
 
     problem_node_by_code: Dict[str, str] = {}
-    for h_idx, (hid, hlabel, hitems, hcol) in enumerate(active_hubs):
+    for h_idx, (hid, hlabel, groups, total, hcol) in enumerate(active_hubs):
         angle = (2.0 * math.pi * h_idx / max(1, len(active_hubs))) - (math.pi / 2.0)
         nodes.append({
             "id": hid,
             "label": hlabel,
-            "sublabel": f"{len(hitems)} item{'s' if len(hitems) != 1 else ''}",
+            "sublabel": f"{total} item{'s' if total != 1 else ''}",
             "category": "section",
             "state": "nominal",
             "color": hcol,
             "ring": 1,
             "x": round(155.0 * math.cos(angle), 1),
             "y": round(130.0 * math.sin(angle), 1),
-            "detail": f"{hlabel} ({len(hitems)} structured entries)",
+            "detail": f"{hlabel} ({total} structured entries)",
         })
         edges.append({"source": "patient_root", "target": hid, "color": hcol, "kind": "HAS_SECTION"})
 
         # Add up to 4 leaf nodes around each hub deterministically
-        subset = hitems[:4]
+        subset = list(itertools.islice(itertools.chain.from_iterable(groups), 4))
         spread = min(1.05, 0.34 * max(1, len(subset) - 1))
+        leaf_builder = _GRAPH_LEAF_BUILDERS[hid]
         for c_idx, item in enumerate(subset):
             offset = 0.0 if len(subset) == 1 else (-spread / 2.0 + (spread * c_idx / (len(subset) - 1)))
             c_angle = angle + offset
             cx = round(295.0 * math.cos(c_angle), 1)
             cy = round(242.0 * math.sin(c_angle), 1)
-            nid = f"{hid}_{c_idx}"
-            _append_graph_leaf(
-                hid, nid, cx, cy, item, doc_date, problem_node_by_code, nodes, edges
-            )
+            leaf_builder(hid, f"{hid}_{c_idx}", cx, cy, item, ctx.doc_date, problem_node_by_code, nodes, edges)
 
     return {"nodes": nodes, "edges": edges}
 
 
-def _append_graph_leaf(
-    hid: str,
-    nid: str,
-    cx: float,
-    cy: float,
-    item: Dict[str, Any],
-    doc_date: str,
-    problem_node_by_code: Dict[str, str],
-    nodes: List[Dict[str, Any]],
-    edges: List[Dict[str, Any]],
-) -> None:
-    if hid == "hub_problems":
-        prob = _extract_problem_concept(item)
-        lbl = prob.get("display_name") or "Condition"
-        pcode = prob.get("code") or "Uncoded"
-        trs = prob.get("translations") or []
-        icd = trs[0].get("code") if trs else None
-        if prob.get("code"):
-            problem_node_by_code[str(prob["code"])] = nid
-        nodes.append({
-            "id": nid,
-            "label": _clean_clinical_label(lbl, max_len=24),
-            "sublabel": f"ICD-10 {icd}" if icd else f"SNOMED {pcode}",
-            "category": "problem",
-            "state": "specialized",
-            "color": _COLOR_INDIGO,
-            "ring": 2,
-            "x": cx,
-            "y": cy,
-            "detail": f"Condition: {lbl} | SNOMED: {pcode}" + (f" | ICD-10-CM: {icd}" if icd else ""),
-        })
-        edges.append({"source": hid, "target": nid, "color": _COLOR_INDIGO, "kind": "DIAGNOSIS"})
-        return
-
-    if hid == "hub_meds":
-        med = item.get("medication") or {}
-        nf = med.get("null_flavor")
-        lbl = med.get("display_name") or (f"Uncoded ({nf})" if nf else "Medication Entry")
-        mcode = med.get("code") or nf or "N/A"
-        dose_fmt = (item.get("dose") or {}).get("formatted") or ""
-        state = "warning" if nf else "nominal"
-        col = _COLOR_AMBER if nf else _COLOR_TEAL
-        nodes.append({
-            "id": nid,
-            "label": lbl.split(" ")[0][:20] if not nf else _clean_clinical_label(lbl, max_len=22),
-            "sublabel": f"RxNorm {mcode}" if med.get("code") else f"nullFlavor {mcode}",
-            "category": "medication",
-            "state": state,
-            "color": col,
-            "ring": 2,
-            "x": cx,
-            "y": cy,
-            "detail": f"Medication: {lbl} | Dose: {dose_fmt or 'Unspecified'} | Code: {mcode}",
-        })
-        edges.append({"source": hid, "target": nid, "color": col, "kind": "PRESCRIBED"})
-        ind_code = str((item.get("indication") or {}).get("code") or "")
-        if ind_code and ind_code in problem_node_by_code:
-            edges.append({
-                "source": nid,
-                "target": problem_node_by_code[ind_code],
-                "color": _COLOR_EMERALD,
-                "kind": "INDICATED_FOR",
-            })
-        return
-
-    if hid == "hub_allergies":
-        sub = item.get("substance") or {}
-        nf = sub.get("null_flavor")
-        lbl = sub.get("display_name") or (f"nullFlavor {nf}" if nf else "Allergen")
-        rxs = item.get("reactions") or []
-        rx_txt = ((rxs[0].get("reaction") or {}).get("display_name") or "") if rxs else ""
-        sev_txt = ((rxs[0].get("severity") or {}).get("display_name") or "") if rxs else ""
-        if "severe" in sev_txt.lower() or "anaphylaxis" in rx_txt.lower():
-            state, col = "critical", _COLOR_CRIMSON
-        elif "moderate" in sev_txt.lower() or nf:
-            state, col = "warning", _COLOR_AMBER
-        else:
-            state, col = "warning", _COLOR_TEAL
-        nodes.append({
-            "id": nid,
-            "label": _clean_clinical_label(lbl, max_len=22),
-            "sublabel": sev_txt or rx_txt or "Active Alert",
-            "category": "allergy",
-            "state": state,
-            "color": col,
-            "ring": 2,
-            "x": cx,
-            "y": cy,
-            "detail": f"Allergen: {lbl} | Reaction: {rx_txt or 'N/A'} | Severity: {sev_txt or 'Unspecified'}",
-        })
-        edges.append({"source": hid, "target": nid, "color": col, "kind": "INTOLERANCE"})
-        return
-
-    if hid == "hub_vitals_labs":
-        is_lab = "test" in item
-        concept = (item.get("test") if is_lab else item.get("vital_sign")) or {}
-        lbl = concept.get("display_name") or ("Lab Result" if is_lab else "Vital Sign")
-        val_d = item.get("value") or {}
-        v_fmt = _format_observation_value(val_d, "null value") if isinstance(val_d, dict) else "Missing Value"
-        interp = ((item.get("interpretation") or {}).get("code") or "").upper()
-        if interp in _ABNORMAL_INTERP_CODES:
-            state, col = "critical", _COLOR_CRIMSON
-        elif not val_d:
-            state, col = "warning", _COLOR_AMBER
-        else:
-            state, col = "passing", _COLOR_EMERALD
-        nodes.append({
-            "id": nid,
-            "label": _clean_clinical_label(lbl, max_len=22),
-            "sublabel": v_fmt,
-            "category": "observation",
-            "state": state,
-            "color": col,
-            "ring": 2,
-            "x": cx,
-            "y": cy,
-            "detail": f"{lbl} ({concept.get('code') or 'Uncoded'}): {v_fmt if v_fmt != 'null value' else 'No value'} [{interp or 'Nominal'}]",
-        })
-        edges.append({"source": hid, "target": nid, "color": col, "kind": "OBSERVED"})
-        return
-
-    if hid == "hub_procs_imm":
-        concept = (
-            item.get("procedure")
-            or item.get("vaccine")
-            or item.get("medication")
-            or _extract_encounter_concept(item)
-        )
-        lbl = concept.get("display_name") or "Clinical Visit"
-        ccode = concept.get("code") or "-"
-        csys = concept.get("code_system_name") or "CPT"
-        col = _COLOR_EMERALD if "vaccine" in item else _COLOR_INDIGO
-        nodes.append({
-            "id": nid,
-            "label": _clean_clinical_label(lbl, max_len=22),
-            "sublabel": f"{csys} {ccode}",
-            "category": "procedure",
-            "state": "passing",
-            "color": col,
-            "ring": 2,
-            "x": cx,
-            "y": cy,
-            "detail": f"{lbl} | {csys}: {ccode} | Date: {item.get('date') or doc_date}",
-        })
-        edges.append({"source": hid, "target": nid, "color": col, "kind": "PERFORMED"})
-
-
-def _match_active_molecules(
-    meds_list: List[Dict[str, Any]],
-    allergies_list: List[Dict[str, Any]],
-) -> List[str]:
-    matched: List[str] = []
-    concepts = [
-        (m.get("medication") or {}) for m in meds_list
-    ] + [
-        (a.get("substance") or {}) for a in allergies_list
-    ]
-    for concept in concepts:
+def _match_active_molecules(ctx: _DocumentContext) -> List[str]:
+    candidates: List[str] = []
+    for concept in itertools.chain(
+        (m.get("medication") or {} for m in ctx.medications),
+        (a.get("substance") or {} for a in ctx.allergies),
+    ):
         code = str(concept.get("code") or "")
         mapped = _RX_MOL_ALIAS.get(code, code)
-        if mapped in MOLECULAR_LIBRARY and mapped not in matched:
-            matched.append(mapped)
-    if "ccda_schema_topology" not in matched:
-        matched.append("ccda_schema_topology")
-    return matched
+        if mapped in MOLECULAR_LIBRARY:
+            candidates.append(mapped)
+    candidates.append("ccda_schema_topology")
+    return _dedup(candidates)
 
 
 def _build_clinical_tables(
-    meds_list: List[Dict[str, Any]],
-    allergies_list: List[Dict[str, Any]],
-    problems_list: List[Dict[str, Any]],
+    ctx: _DocumentContext,
     quantitative_metrics: List[Dict[str, Any]],
-    labs_list: List[Dict[str, Any]],
-    proc_list: List[Dict[str, Any]],
-    imm_list: List[Dict[str, Any]],
-    enc_list: List[Dict[str, Any]],
-    doc_date: str,
 ) -> Dict[str, List[Dict[str, Any]]]:
     meds_rows = []
-    for med_entry in meds_list:
+    for med_entry in ctx.medications:
         med = med_entry.get("medication") or {}
         nf = med.get("null_flavor")
         meds_rows.append({
@@ -896,57 +964,34 @@ def _build_clinical_tables(
         })
 
     allergy_rows = []
-    for allergy in allergies_list:
+    for allergy in ctx.allergies:
         sub = allergy.get("substance") or {}
         nf = sub.get("null_flavor")
-        rxs = allergy.get("reactions") or []
-        rx_names = [
-            (r.get("reaction") or {}).get("display_name")
-            for r in rxs
-            if (r.get("reaction") or {}).get("display_name")
-        ]
-        sev_names = [
-            (r.get("severity") or {}).get("display_name")
-            for r in rxs
-            if (r.get("severity") or {}).get("display_name")
-        ]
-        top_sev = allergy.get("severity")
-        if not sev_names and isinstance(top_sev, dict) and top_sev.get("display_name"):
-            sev_names.append(top_sev["display_name"])
-        sev_joined = ", ".join(sev_names) or "Unspecified"
-        if "severe" in sev_joined.lower() or any("anaphylaxis" in name.lower() for name in rx_names):
-            allergy_state = "critical"
-        elif "moderate" in sev_joined.lower() or nf:
-            allergy_state = "warning"
-        else:
-            allergy_state = "nominal"
-        eff_time = allergy.get("effective_time")
+        rx_names, sev_names, allergy_state = _extract_allergy_summary(allergy)
         allergy_rows.append({
             "substance": sub.get("display_name") or (f"NullFlavor ({nf})" if nf else "Unspecified"),
             "code": sub.get("code") or nf or "-",
             "system": sub.get("code_system_name") or ("NullFlavor" if nf else "-"),
             "reaction": ", ".join(rx_names) or "-",
-            "severity": sev_joined,
-            "onset": eff_time.get("low") if isinstance(eff_time, dict) else "-",
+            "severity": ", ".join(sev_names) or "Unspecified",
+            "onset": _extract_date_point(allergy.get("effective_time")),
             "status": allergy.get("status") or "active",
             "state": allergy_state,
         })
 
     problem_rows = []
-    for prob_entry in problems_list:
+    for prob_entry in ctx.problems:
         prob = _extract_problem_concept(prob_entry)
         icd_codes = [
             f"{t.get('code')} ({t.get('code_system_name') or 'ICD-10'})"
             for t in (prob.get("translations") or [])
             if t.get("code")
         ]
-        eff = prob_entry.get("effective_time") or prob_entry.get("date")
-        onset = eff.get("low") if isinstance(eff, dict) else (str(eff) if eff else "-")
         problem_rows.append({
             "condition": prob.get("display_name") or "Condition",
             "snomed": prob.get("code") or "-",
             "crosswalk": ", ".join(icd_codes) or "-",
-            "onset": onset or "-",
+            "onset": _extract_date_point(prob_entry.get("effective_time") or prob_entry.get("date")),
             "status": prob_entry.get("status") or "active",
             "state": "passing" if (prob_entry.get("status") or "").lower() in ("active", "completed", "resolved") else "nominal",
         })
@@ -969,10 +1014,10 @@ def _build_clinical_tables(
         })
 
     # Also surface qualitative/boolean/missing-value labs so non-numeric and sample_4 anomalies are explicitly visible
-    for lab in labs_list:
+    for lab in ctx.labs:
         val_d = lab.get("value")
         raw_val = val_d.get("value") if isinstance(val_d, dict) else None
-        if isinstance(raw_val, (int, float)) and not isinstance(raw_val, bool):
+        if not isinstance(raw_val, str) and parse_finite_float(raw_val) is not None:
             continue
         test = lab.get("test") or {}
         v_raw = _format_observation_value(val_d, "MISSING <value>")
@@ -982,12 +1027,12 @@ def _build_clinical_tables(
             "loinc": test.get("code") or "-",
             "value": str(v_raw),
             "range": "-",
-            "date": lab.get("date") or doc_date,
+            "date": lab.get("date") or ctx.doc_date,
             "state": "warning" if v_raw == "MISSING <value>" else "nominal",
         })
 
     proc_imm_rows = []
-    for proc_entry in proc_list:
+    for proc_entry in ctx.procedures:
         pc = proc_entry.get("procedure") or {}
         proc_imm_rows.append({
             "kind": "Procedure",
@@ -997,7 +1042,7 @@ def _build_clinical_tables(
             "date": proc_entry.get("date") or "-",
             "state": "passing",
         })
-    for imm in imm_list:
+    for imm in ctx.immunizations:
         vx = imm.get("vaccine") or imm.get("medication") or {}
         proc_imm_rows.append({
             "kind": "Immunization",
@@ -1007,10 +1052,8 @@ def _build_clinical_tables(
             "date": imm.get("date") or imm.get("administration_date") or "-",
             "state": "passing",
         })
-    for enc in enc_list:
+    for enc in ctx.encounters:
         ec = _extract_encounter_concept(enc)
-        eff = enc.get("effective_time") or enc.get("date")
-        edate = eff.get("low") if isinstance(eff, dict) else (str(eff) if eff else "-")
         locations = enc.get("locations") or []
         performers = enc.get("performers") or []
         if locations:
@@ -1024,7 +1067,7 @@ def _build_clinical_tables(
             "name": ec.get("display_name") or "Clinical Visit",
             "code": f"{ec.get('code_system_name') or 'CPT'} {ec.get('code') or ''}".strip(),
             "detail": loc_detail or "Clinical Visit",
-            "date": edate or "-",
+            "date": _extract_date_point(enc.get("effective_time") or enc.get("date")),
             "state": "nominal",
         })
 
@@ -1035,6 +1078,49 @@ def _build_clinical_tables(
         "observations": obs_rows,
         "activities": proc_imm_rows,
     }
+
+
+def _extract_document_context(data: Dict[str, Any], filename: str) -> _DocumentContext:
+    meta = data.get("document_meta") or {}
+    patient = data.get("patient") or {}
+    summary = data.get("summary") or {}
+    sections = data.get("sections") or {}
+
+    doc_title = meta.get("title") or "Clinical Document"
+    doc_id_obj = meta.get("document_id") or {}
+    doc_type = meta.get("document_type") or {}
+    primary_mrn = next(
+        (str(pid["extension"]) for pid in (patient.get("ids") or []) if pid.get("extension")),
+        "Unspecified",
+    )
+    return _DocumentContext(
+        meta=meta,
+        patient=patient,
+        summary=summary,
+        sections=sections,
+        filename=filename,
+        patient_name=(patient.get("name") or {}).get("full_name") or summary.get("patient_name") or "Unidentified Patient",
+        dob=patient.get("birth_time") or summary.get("date_of_birth") or "Unspecified",
+        gender=(patient.get("gender") or {}).get("display_name") or summary.get("gender") or "Unspecified",
+        primary_mrn=primary_mrn,
+        doc_title=doc_title,
+        doc_date=meta.get("effective_time") or "Unspecified",
+        doc_id_obj=doc_id_obj,
+        doc_id=doc_id_obj.get("extension") or doc_id_obj.get("root") or "Unspecified",
+        doc_type=doc_type,
+        doc_loinc=doc_type.get("code") or "Unspecified",
+        doc_loinc_name=doc_type.get("display_name") or doc_title,
+        template_ids=meta.get("template_ids") or [],
+        allergies=collect_section_items(sections, ("allergies",), "entries"),
+        medications=collect_section_items(sections, MEDICATION_SECTION_KEYS, "entries"),
+        problems=collect_section_items(sections, PROBLEM_SECTION_KEYS, "entries"),
+        vitals=collect_panel_items(sections, ("vital_signs",), "measurements"),
+        labs=collect_panel_items(sections, ("results",), "results"),
+        immunizations=collect_section_items(sections, ("immunizations",), "entries"),
+        encounters=collect_section_items(sections, ("encounters",), "entries"),
+        procedures=collect_section_items(sections, ("procedures",), "entries"),
+        social_history=collect_section_items(sections, ("social_history",), "entries"),
+    )
 
 
 def build_document_record(
@@ -1048,121 +1134,42 @@ def build_document_record(
     Section x Vocabulary heatmap counts, quantitative biomarker series,
     deterministic entity relationship graph, and active 3D molecular structures.
     """
-    meta = data.get("document_meta") or {}
-    patient = data.get("patient") or {}
-    summary = data.get("summary") or {}
-    sections = data.get("sections") or {}
-
-    patient_name = (patient.get("name") or {}).get("full_name") or summary.get("patient_name") or "Unidentified Patient"
-    dob = patient.get("birth_time") or summary.get("date_of_birth") or "Unspecified"
-    gender = (patient.get("gender") or {}).get("display_name") or summary.get("gender") or "Unspecified"
-    doc_title = meta.get("title") or "Clinical Document"
-    doc_date = meta.get("effective_time") or "Unspecified"
-    doc_id_obj = meta.get("document_id") or {}
-    doc_id = doc_id_obj.get("extension") or doc_id_obj.get("root") or "Unspecified"
-    doc_type = meta.get("document_type") or {}
-    doc_loinc = doc_type.get("code") or "Unspecified"
-    doc_loinc_name = doc_type.get("display_name") or doc_title
-    template_ids = meta.get("template_ids") or []
-
-    primary_mrn = next(
-        (str(pid["extension"]) for pid in (patient.get("ids") or []) if pid.get("extension")),
-        "Unspecified",
-    )
-
-    allergies_list = collect_section_items(sections, ("allergies",), "entries")
-    meds_list = collect_section_items(sections, MEDICATION_SECTION_KEYS, "entries")
-    problems_list = collect_section_items(sections, PROBLEM_SECTION_KEYS, "entries")
-    vitals_measurements = collect_panel_items(sections, ("vital_signs",), "measurements")
-    labs_list = collect_panel_items(sections, ("results",), "results")
-    imm_list = collect_section_items(sections, ("immunizations",), "entries")
-    enc_list = collect_section_items(sections, ("encounters",), "entries")
-    proc_list = collect_section_items(sections, ("procedures",), "entries")
-    social_list = collect_section_items(sections, ("social_history",), "entries")
-
-    code_systems_summary, heatmap, total_resolved_codes, null_flavor_events = _build_terminology_heatmap(
-        doc_type,
-        allergies_list,
-        meds_list,
-        problems_list,
-        vitals_measurements,
-        labs_list,
-        imm_list,
-        proc_list,
-        enc_list,
-        social_list,
-    )
-    validation_records, warn_count, crit_count, overall_conformance = _build_validation_records(
-        template_ids,
-        doc_loinc,
-        doc_loinc_name,
-        doc_date,
-        patient,
-        summary,
-        patient_name,
-        dob,
-        gender,
-        len(sections),
-        null_flavor_events,
-    )
-    provenance_records = _build_provenance_records(meta, doc_title, doc_id_obj, doc_id, doc_date)
-    quantitative_metrics = _build_quantitative_metrics(vitals_measurements, labs_list, doc_date)
-    relationship_graph = _build_relationship_graph(
-        patient_name,
-        primary_mrn,
-        dob,
-        gender,
-        filename,
-        doc_date,
-        problems_list,
-        meds_list,
-        allergies_list,
-        vitals_measurements,
-        labs_list,
-        proc_list,
-        imm_list,
-        enc_list,
-    )
-    matched_mol_ids = _match_active_molecules(meds_list, allergies_list)
-    clinical_tables = _build_clinical_tables(
-        meds_list,
-        allergies_list,
-        problems_list,
-        quantitative_metrics,
-        labs_list,
-        proc_list,
-        imm_list,
-        enc_list,
-        doc_date,
-    )
+    ctx = _extract_document_context(data, filename)
+    code_systems_summary, heatmap, total_resolved_codes, null_flavor_events = _build_terminology_heatmap(ctx)
+    validation_records, warn_count, crit_count, overall_conformance = _build_validation_records(ctx, null_flavor_events)
+    provenance_records = _build_provenance_records(ctx)
+    quantitative_metrics = _build_quantitative_metrics(ctx)
+    relationship_graph = _build_relationship_graph(ctx)
+    matched_mol_ids = _match_active_molecules(ctx)
+    clinical_tables = _build_clinical_tables(ctx, quantitative_metrics)
 
     return {
         "key": doc_key or filename,
         "filename": filename,
-        "doc_title": doc_title,
-        "doc_loinc": doc_loinc,
-        "doc_loinc_name": doc_loinc_name,
-        "doc_id": doc_id,
-        "doc_date": doc_date,
-        "patient_name": patient_name,
-        "dob": dob,
-        "gender": gender,
-        "mrn": primary_mrn,
+        "doc_title": ctx.doc_title,
+        "doc_loinc": ctx.doc_loinc,
+        "doc_loinc_name": ctx.doc_loinc_name,
+        "doc_id": ctx.doc_id,
+        "doc_date": ctx.doc_date,
+        "patient_name": ctx.patient_name,
+        "dob": ctx.dob,
+        "gender": ctx.gender,
+        "mrn": ctx.primary_mrn,
         "conformance": overall_conformance,
         "warn_count": warn_count,
         "crit_count": crit_count,
         "null_flavor_count": len(null_flavor_events),
-        "section_count": len(sections),
+        "section_count": len(ctx.sections),
         "total_resolved_codes": total_resolved_codes,
         "counts": {
-            "allergies": len(allergies_list),
-            "medications": len(meds_list),
-            "problems": len(problems_list),
-            "vitals": len(vitals_measurements),
-            "labs": len(labs_list),
-            "procedures": len(proc_list),
-            "immunizations": len(imm_list),
-            "encounters": len(enc_list),
+            "allergies": len(ctx.allergies),
+            "medications": len(ctx.medications),
+            "problems": len(ctx.problems),
+            "vitals": len(ctx.vitals),
+            "labs": len(ctx.labs),
+            "procedures": len(ctx.procedures),
+            "immunizations": len(ctx.immunizations),
+            "encounters": len(ctx.encounters),
         },
         "code_systems": code_systems_summary,
         "heatmap": heatmap,
@@ -1192,14 +1199,11 @@ def collect_workspace_documents(project_root: str) -> List[Dict[str, Any]]:
             with open(fpath, "rb") as xf:
                 raw_bytes = xf.read()
             raw_xml = raw_bytes.decode("utf-8", errors="replace")
-            parsed = parse_ccda(raw_bytes, strict=False)
+            parsed = parse_ccda(raw_bytes, include_all_sections_list=False, strict=False)
             docs.append(build_document_record(parsed, raw_xml, fname, doc_key=fname))
         except Exception:
             continue
     return docs
-
-
-_collect_workspace_documents = collect_workspace_documents
 
 
 def generate_workspace_dashboard_html(
@@ -1261,25 +1265,11 @@ def _render_dashboard_html(
     page_title: str,
 ) -> str:
     host_theme = detect_host_system_theme()
-    first_doc = documents[0]
-    mapping_sections = [
-        (
-            {
-                **sec,
-                "cda_template": first_doc["filename"],
-                "loinc": f"{first_doc['doc_loinc']} ({first_doc['doc_loinc_name']})",
-            }
-            if sec["id"] == "full_files"
-            else sec
-        )
-        for sec in MAPPING_SECTIONS
-    ]
-
     bundle = {
         "system_theme": host_theme,
         "active_doc_key": active_doc_key,
         "documents": documents,
-        "mapping_sections": mapping_sections,
+        "mapping_sections": MAPPING_SECTIONS,
         "vocabulary_registry": VOCABULARY_REGISTRY,
         "molecules": MOLECULAR_LIBRARY,
     }
@@ -1313,7 +1303,6 @@ def _render_dashboard_html(
       --border: #E7E5E4;
       --text-primary: #1C1917;
       --text-secondary: #787774;
-      --chart-grid: #E7E5E4;
       --surface-subtle: #F5F5F4;
       --code-surface: #FAFAF9;
     }}
@@ -1324,7 +1313,6 @@ def _render_dashboard_html(
       --border: #292A30;
       --text-primary: #ECE8E2;
       --text-secondary: #9A9895;
-      --chart-grid: #292A30;
       --surface-subtle: #1D1F27;
       --code-surface: #0D0E11;
     }}
@@ -1363,7 +1351,7 @@ def _render_dashboard_html(
     }}
 
     /* Tabular numerals across all monospaced & numerical surfaces */
-    code, pre, .mono, .tabular {{
+    code, pre, .mono {{
       font-family: var(--font-mono);
       font-variant-numeric: tabular-nums;
     }}
@@ -1404,12 +1392,6 @@ def _render_dashboard_html(
       line-height: 1.1;
       letter-spacing: -0.015em;
       color: var(--text-primary);
-    }}
-
-    .brand-subtitle {{
-      margin: 0;
-      font-size: 12px;
-      color: var(--text-secondary);
     }}
 
     .toolbar-controls {{
@@ -1539,20 +1521,24 @@ def _render_dashboard_html(
     }}
 
     .theme-btn {{
+      width: 28px;
       height: 26px;
-      padding: 0 9px;
+      padding: 0;
       border: 1px solid transparent;
       border-radius: 4px;
       background: transparent;
       color: var(--text-secondary);
-      font-family: var(--font-sans);
-      font-size: 11.5px;
-      font-weight: 500;
+      line-height: 0;
       cursor: pointer;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       transition: background-color 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+    }}
+
+    .theme-btn svg {{
+      display: block;
+      pointer-events: none;
     }}
 
     .theme-btn:hover {{
@@ -1766,13 +1752,6 @@ def _render_dashboard_html(
       align-items: center;
       justify-content: space-between;
       gap: 10px;
-    }}
-
-    .pane-title-group {{
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-      min-width: 0;
     }}
 
     .pane-title {{
@@ -2151,34 +2130,48 @@ def _render_dashboard_html(
         </div>
 
         <!-- Segmented Theme Selector (DESIGN.md Section 3) -->
-        <div class="theme-segmented" role="group" aria-label="Theme Mode">
+        <div class="theme-segmented" role="group" aria-label="Color theme">
           <button
             id="theme-btn-light"
             type="button"
             class="theme-btn"
-            title="Light Theme"
-            aria-label="Light Theme"
+            title="Light theme"
+            aria-label="Light theme"
             data-theme-mode="light"
             aria-pressed="false"
-          >Light</button>
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"></path>
+            </svg>
+          </button>
           <button
             id="theme-btn-dark"
             type="button"
             class="theme-btn"
-            title="Dark Theme"
-            aria-label="Dark Theme"
+            title="Dark theme"
+            aria-label="Dark theme"
             data-theme-mode="dark"
             aria-pressed="false"
-          >Dark</button>
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
           <button
             id="theme-btn-system"
             type="button"
             class="theme-btn active"
-            title="System Theme"
-            aria-label="System Theme"
+            title="System theme"
+            aria-label="System theme"
             data-theme-mode="system"
             aria-pressed="true"
-          >System</button>
+          >
+            <svg viewBox="0 0 24 24" aria-hidden="true" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="3" width="20" height="14" rx="2"></rect>
+              <path d="M8 21h8M12 17v4"></path>
+            </svg>
+          </button>
         </div>
       </div>
     </div>
@@ -2573,10 +2566,12 @@ def _render_dashboard_html(
       return fallback || PALETTE.teal;
     }}
 
-    function highlightAndCount(rawStr, query) {{
+    function highlightAndCount(rawStr, queryOrRe) {{
       const s = String(rawStr === null || rawStr === undefined ? "" : rawStr);
-      if (!query) return {{ html: escapeHtml(s), count: 0 }};
-      const re = new RegExp(escapeRegExp(query), "gi");
+      if (!queryOrRe) return {{ html: escapeHtml(s), count: 0 }};
+      const re = queryOrRe instanceof RegExp
+        ? new RegExp(queryOrRe.source, queryOrRe.flags)
+        : new RegExp(escapeRegExp(queryOrRe), "gi");
       const chunks = [];
       let last = 0;
       let count = 0;
@@ -2591,14 +2586,19 @@ def _render_dashboard_html(
       return {{ html: chunks.join(""), count: count }};
     }}
 
-    function highlightRawText(rawStr, query) {{
-      return highlightAndCount(rawStr, query).html;
+    function highlightRawText(rawStr, queryOrRe) {{
+      return highlightAndCount(rawStr, queryOrRe).html;
     }}
 
     // =========================================================================
     // 2. LIGHT, DARK & CROSS-PLATFORM SYSTEM THEME ENGINE (DESIGN.md Section 3)
     // =========================================================================
     const THEME_STORAGE_KEY = "ccda-dashboard-theme-mode";
+    const THEME_BUTTONS = [
+      ["theme-btn-light", "light"],
+      ["theme-btn-dark", "dark"],
+      ["theme-btn-system", "system"]
+    ];
     const mediaQueryDark = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 
     function resolveSystemTheme() {{
@@ -2611,21 +2611,17 @@ def _render_dashboard_html(
       return BUNDLE.system_theme === "dark" ? "dark" : "light";
     }}
 
-    function applyThemeMode(mode, persist) {{
+    function applyThemeMode(mode, persist, skipRender) {{
       if (mode !== "light" && mode !== "dark" && mode !== "system") {{
         mode = "system";
       }}
+      const prevResolved = state.resolvedTheme;
       state.themeMode = mode;
       state.resolvedTheme = (mode === "system") ? resolveSystemTheme() : mode;
 
       document.documentElement.setAttribute("data-theme", state.resolvedTheme);
 
-      const btnIds = [
-        ["theme-btn-light", "light"],
-        ["theme-btn-dark", "dark"],
-        ["theme-btn-system", "system"]
-      ];
-      btnIds.forEach(function (pair) {{
+      THEME_BUTTONS.forEach(function (pair) {{
         const btn = document.getElementById(pair[0]);
         if (!btn) return;
         const isActive = (pair[1] === mode);
@@ -2638,6 +2634,8 @@ def _render_dashboard_html(
           localStorage.setItem(THEME_STORAGE_KEY, mode);
         }} catch (e) {{}}
       }}
+
+      if (skipRender || prevResolved === state.resolvedTheme) return;
 
       // Cleanly re-render theme-aware visualizations without resetting camera or viewport
       renderQuantitativeChart();
@@ -2654,7 +2652,7 @@ def _render_dashboard_html(
           saved = stored;
         }}
       }} catch (e) {{}}
-      applyThemeMode(saved, false);
+      applyThemeMode(saved, false, true);
 
       if (mediaQueryDark) {{
         const onSystemChange = function () {{
@@ -2669,11 +2667,11 @@ def _render_dashboard_html(
         }}
       }}
 
-      ["theme-btn-light", "theme-btn-dark", "theme-btn-system"].forEach(function (id) {{
-        const btn = document.getElementById(id);
+      THEME_BUTTONS.forEach(function (pair) {{
+        const btn = document.getElementById(pair[0]);
         if (btn) {{
           btn.addEventListener("click", function () {{
-            applyThemeMode(btn.getAttribute("data-theme-mode") || "system", true);
+            applyThemeMode(btn.getAttribute("data-theme-mode") || pair[1], true);
           }});
         }}
       }});
@@ -2924,15 +2922,18 @@ def _render_dashboard_html(
       return "rgb(" + r + "," + g + "," + bl + ")";
     }}
 
-    function heatmapRampColor(t, surfaceHex) {{
-      const c0 = hexToRgb(surfaceHex);
-      const c1 = hexToRgb(PALETTE.teal);
-      const c2 = hexToRgb(PALETTE.indigo);
-      const c3 = hexToRgb(PALETTE.rose);
+    const PALETTE_RGB = {{
+      teal: hexToRgb(PALETTE.teal),
+      indigo: hexToRgb(PALETTE.indigo),
+      rose: hexToRgb(PALETTE.rose)
+    }};
+    const SHORT_COL_LABELS = {{ "SNOMED CT": "SNOMED", "ICD-10-CM": "ICD-10" }};
+
+    function heatmapRampColor(t, surfaceHex, surfaceRgb) {{
       if (t <= 0) return surfaceHex;
-      if (t <= 0.38) return lerpRgb(c0, c1, Math.max(0.22, t / 0.38));
-      if (t <= 0.72) return lerpRgb(c1, c2, (t - 0.38) / 0.34);
-      return lerpRgb(c2, c3, Math.min(1, (t - 0.72) / 0.28));
+      if (t <= 0.38) return lerpRgb(surfaceRgb, PALETTE_RGB.teal, Math.max(0.22, t / 0.38));
+      if (t <= 0.72) return lerpRgb(PALETTE_RGB.teal, PALETTE_RGB.indigo, (t - 0.38) / 0.34);
+      return lerpRgb(PALETTE_RGB.indigo, PALETTE_RGB.rose, Math.min(1, (t - 0.72) / 0.28));
     }}
 
     function renderHeatmap() {{
@@ -2940,6 +2941,7 @@ def _render_dashboard_html(
       const doc = getActiveDoc();
       if (!svg || !doc || !doc.heatmap) return;
       const tc = getThemeColors();
+      const surfaceRgb = hexToRgb(tc.surface);
 
       const rows = doc.heatmap.rows || [];
       const cols = doc.heatmap.cols || [];
@@ -2960,7 +2962,7 @@ def _render_dashboard_html(
       let parts = [];
       cols.forEach(function (colName, cIdx) {{
         const cx = padL + cIdx * cellW + cellW / 2;
-        const shortCol = colName === "SNOMED CT" ? "SNOMED" : (colName === "ICD-10-CM" ? "ICD-10" : colName);
+        const shortCol = SHORT_COL_LABELS[colName] || colName;
         parts.push(
           '<text x="' + cx.toFixed(1) + '" y="21" fill="' + tc.textSecondary +
           '" font-family="IBM Plex Mono, monospace" font-size="10" font-weight="500" text-anchor="middle">' +
@@ -2981,7 +2983,7 @@ def _render_dashboard_html(
           const cellCount = safeNum(rawCell.count, 0);
           const cellExamples = Array.isArray(rawCell.examples) ? rawCell.examples : [];
           const norm = cellCount === 0 ? 0 : Math.min(1, cellCount / maxCount);
-          const fill = heatmapRampColor(norm, tc.surface);
+          const fill = heatmapRampColor(norm, tc.surface, surfaceRgb);
           const cx = padL + cIdx * cellW;
           const textFill = cellCount === 0 ? tc.textSecondary : (norm > 0.25 ? "#FFFFFF" : tc.textPrimary);
           const exStr = cellExamples.length
@@ -3083,6 +3085,7 @@ def _render_dashboard_html(
       const sc = state.graph.zoom.toFixed(3);
       svg.innerHTML = '<g id="graph-camera-group" transform="translate(' + tx + ',' + ty + ') scale(' + sc + ')">' +
         edgeParts.join("") + nodeParts.join("") + '</g>';
+      graphCameraEl = document.getElementById("graph-camera-group");
 
       document.getElementById("node-map-stats").textContent = nodes.length + " Nodes | " + edges.length + " Edges";
       const selNode = nodeMap[state.graph.selectedNodeId];
@@ -3099,8 +3102,9 @@ def _render_dashboard_html(
       }});
     }}
 
+    let graphCameraEl = null;
     function updateGraphCameraTransform() {{
-      const g = document.getElementById("graph-camera-group");
+      const g = graphCameraEl || document.getElementById("graph-camera-group");
       if (g) {{
         g.setAttribute(
           "transform",
@@ -3165,9 +3169,14 @@ def _render_dashboard_html(
       return PALETTE.teal;
     }}
 
+    let svg3dEl = null;
+    let svg3dRect = null;
+    let mol3dVisible = true;
+
     function init3DRenderer() {{
       const svg3d = document.getElementById("structural-3d-svg");
       if (!svg3d) return;
+      svg3dEl = svg3d;
 
       updateRendererButtons();
 
@@ -3187,9 +3196,15 @@ def _render_dashboard_html(
         state.mol3d.rotX = Math.max(-1.45, Math.min(1.45, state.mol3d.rotX + dy * 0.011));
         draw3DScene();
       }});
+      svg3d.addEventListener("mouseenter", function () {{
+        svg3dRect = svg3d.getBoundingClientRect();
+      }});
+      window.addEventListener("resize", function () {{
+        svg3dRect = null;
+      }});
       svg3d.addEventListener("mousemove", function (e) {{
         if (state.mol3d.dragging) return;
-        const rect = svg3d.getBoundingClientRect();
+        const rect = svg3dRect || (svg3dRect = svg3d.getBoundingClientRect());
         const mx = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 680;
         const my = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 310;
         let hit = null;
@@ -3207,6 +3222,7 @@ def _render_dashboard_html(
         }}
       }});
       svg3d.addEventListener("mouseleave", function () {{
+        svg3dRect = null;
         if (state.mol3d.hoveredAtom) {{
           state.mol3d.hoveredAtom = null;
           updateMoleculeReadout();
@@ -3235,8 +3251,16 @@ def _render_dashboard_html(
       }});
 
       document.addEventListener("visibilitychange", function () {{
-        if (!document.hidden && state.mol3d.autoSpin) schedule3DSpin();
+        if (!document.hidden && state.mol3d.autoSpin && mol3dVisible) schedule3DSpin();
       }});
+
+      if (typeof IntersectionObserver === "function") {{
+        const observer = new IntersectionObserver(function (entries) {{
+          mol3dVisible = entries.some(function (en) {{ return en.isIntersecting; }});
+          if (mol3dVisible && state.mol3d.autoSpin) schedule3DSpin();
+        }}, {{ threshold: 0.05 }});
+        observer.observe(svg3d);
+      }}
 
       schedule3DSpin();
     }}
@@ -3343,7 +3367,7 @@ def _render_dashboard_html(
     }}
 
     function draw3DScene() {{
-      const svg3d = document.getElementById("structural-3d-svg");
+      const svg3d = svg3dEl || document.getElementById("structural-3d-svg");
       const mol = (BUNDLE.molecules || {{}})[state.mol3d.activeId];
       if (!svg3d || !mol) return;
 
@@ -3389,14 +3413,14 @@ def _render_dashboard_html(
 
     let mol3dSpinPending = false;
     function schedule3DSpin() {{
-      if (mol3dSpinPending || !state.mol3d.autoSpin || (typeof document !== "undefined" && document.hidden)) return;
+      if (mol3dSpinPending || !state.mol3d.autoSpin || !mol3dVisible || (typeof document !== "undefined" && document.hidden)) return;
       mol3dSpinPending = true;
       requestAnimationFrame(tick3DSpin);
     }}
 
     function tick3DSpin() {{
       mol3dSpinPending = false;
-      if (!state.mol3d.autoSpin || (typeof document !== "undefined" && document.hidden)) return;
+      if (!state.mol3d.autoSpin || !mol3dVisible || (typeof document !== "undefined" && document.hidden)) return;
       if (!state.mol3d.dragging) {{
         state.mol3d.rotY += 0.0065;
         draw3DScene();
@@ -3411,6 +3435,69 @@ def _render_dashboard_html(
       return '<span class="status-token ' + escapeHtml(st || "") + '">' + escapeHtml(label) + '</span>';
     }}
 
+    const LEDGER_SCHEMAS = {{
+      medications: {{
+        head: "<tr><th>Medication</th><th>Code</th><th>Dose</th><th>Route &amp; Schedule</th><th>State</th></tr>",
+        empty: "No structured medication entries in active document.",
+        row: function (r) {{
+          return "<tr>" +
+            '<td class="prose-cell">' + escapeHtml(r.name) + "</td>" +
+            "<td>" + escapeHtml(r.system + " " + r.code) + "</td>" +
+            "<td>" + escapeHtml(r.dose) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.route + " | " + r.schedule) + "</td>" +
+            "<td>" + renderBadgeHtml(r.status, r.state) + "</td></tr>";
+        }}
+      }},
+      allergies: {{
+        head: "<tr><th>Substance</th><th>Code</th><th>Reaction</th><th>Severity</th><th>Onset</th></tr>",
+        empty: "No structured allergy entries in active document.",
+        row: function (r) {{
+          return "<tr>" +
+            '<td class="prose-cell">' + escapeHtml(r.substance) + "</td>" +
+            "<td>" + escapeHtml(r.system + " " + r.code) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.reaction) + "</td>" +
+            "<td>" + renderBadgeHtml(r.severity, r.state) + "</td>" +
+            "<td>" + escapeHtml(r.onset) + "</td></tr>";
+        }}
+      }},
+      problems: {{
+        head: "<tr><th>Condition / Diagnosis</th><th>SNOMED CT</th><th>ICD-10-CM Crosswalk</th><th>Onset</th><th>State</th></tr>",
+        empty: "No structured problem entries in active document.",
+        row: function (r) {{
+          return "<tr>" +
+            '<td class="prose-cell">' + escapeHtml(r.condition) + "</td>" +
+            "<td>" + escapeHtml(r.snomed) + "</td>" +
+            "<td>" + escapeHtml(r.crosswalk) + "</td>" +
+            "<td>" + escapeHtml(r.onset) + "</td>" +
+            "<td>" + renderBadgeHtml(r.status, r.state) + "</td></tr>";
+        }}
+      }},
+      observations: {{
+        head: "<tr><th>Type</th><th>Observation / Assay</th><th>LOINC</th><th>Result</th><th>Ref Interval</th></tr>",
+        empty: "No vital sign or laboratory observations in active document.",
+        row: function (r) {{
+          return "<tr>" +
+            "<td>" + renderBadgeHtml(r.domain, r.state) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.name) + "</td>" +
+            "<td>" + escapeHtml(r.loinc) + "</td>" +
+            "<td>" + escapeHtml(r.value) + "</td>" +
+            "<td>" + escapeHtml(r.range) + "</td></tr>";
+        }}
+      }},
+      activities: {{
+        head: "<tr><th>Category</th><th>Clinical Activity</th><th>Terminology Code</th><th>Detail</th><th>Date</th></tr>",
+        empty: "No procedures, immunizations, or encounters in active document.",
+        row: function (r) {{
+          return "<tr>" +
+            "<td>" + renderBadgeHtml(r.kind, r.state) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.name) + "</td>" +
+            "<td>" + escapeHtml(r.code) + "</td>" +
+            '<td class="prose-cell">' + escapeHtml(r.detail) + "</td>" +
+            "<td>" + escapeHtml(r.date) + "</td></tr>";
+        }}
+      }}
+    }};
+
     function renderClinicalLedger() {{
       const doc = getActiveDoc();
       if (!doc || !doc.clinical_tables) return;
@@ -3419,62 +3506,17 @@ def _render_dashboard_html(
       const countEl = document.getElementById("clinical-ledger-count");
       const tab = state.ledgerTab;
       const rows = doc.clinical_tables[tab] || [];
+      const schema = LEDGER_SCHEMAS[tab] || LEDGER_SCHEMAS.activities;
 
       countEl.textContent = rows.length + " Record" + (rows.length === 1 ? "" : "s");
       countEl.className = "status-token " + (rows.length > 0 ? "nominal" : "");
-
-      if (tab === "medications") {{
-        head.innerHTML = "<tr><th>Medication</th><th>Code</th><th>Dose</th><th>Route &amp; Schedule</th><th>State</th></tr>";
-        body.innerHTML = rows.length ? rows.map(function (r) {{
-          return "<tr>" +
-            '<td class="prose-cell">' + escapeHtml(r.name) + "</td>" +
-            "<td>" + escapeHtml(r.system + " " + r.code) + "</td>" +
-            "<td>" + escapeHtml(r.dose) + "</td>" +
-            '<td class="prose-cell">' + escapeHtml(r.route + " | " + r.schedule) + "</td>" +
-            "<td>" + renderBadgeHtml(r.status, r.state) + "</td></tr>";
-        }}).join("") : '<tr><td colspan="5">No structured medication entries in active document.</td></tr>';
-      }} else if (tab === "allergies") {{
-        head.innerHTML = "<tr><th>Substance</th><th>Code</th><th>Reaction</th><th>Severity</th><th>Onset</th></tr>";
-        body.innerHTML = rows.length ? rows.map(function (r) {{
-          return "<tr>" +
-            '<td class="prose-cell">' + escapeHtml(r.substance) + "</td>" +
-            "<td>" + escapeHtml(r.system + " " + r.code) + "</td>" +
-            '<td class="prose-cell">' + escapeHtml(r.reaction) + "</td>" +
-            "<td>" + renderBadgeHtml(r.severity, r.state) + "</td>" +
-            "<td>" + escapeHtml(r.onset) + "</td></tr>";
-        }}).join("") : '<tr><td colspan="5">No structured allergy entries in active document.</td></tr>';
-      }} else if (tab === "problems") {{
-        head.innerHTML = "<tr><th>Condition / Diagnosis</th><th>SNOMED CT</th><th>ICD-10-CM Crosswalk</th><th>Onset</th><th>State</th></tr>";
-        body.innerHTML = rows.length ? rows.map(function (r) {{
-          return "<tr>" +
-            '<td class="prose-cell">' + escapeHtml(r.condition) + "</td>" +
-            "<td>" + escapeHtml(r.snomed) + "</td>" +
-            "<td>" + escapeHtml(r.crosswalk) + "</td>" +
-            "<td>" + escapeHtml(r.onset) + "</td>" +
-            "<td>" + renderBadgeHtml(r.status, r.state) + "</td></tr>";
-        }}).join("") : '<tr><td colspan="5">No structured problem entries in active document.</td></tr>';
-      }} else if (tab === "observations") {{
-        head.innerHTML = "<tr><th>Type</th><th>Observation / Assay</th><th>LOINC</th><th>Result</th><th>Ref Interval</th></tr>";
-        body.innerHTML = rows.length ? rows.map(function (r) {{
-          return "<tr>" +
-            "<td>" + renderBadgeHtml(r.domain, r.state) + "</td>" +
-            '<td class="prose-cell">' + escapeHtml(r.name) + "</td>" +
-            "<td>" + escapeHtml(r.loinc) + "</td>" +
-            "<td>" + escapeHtml(r.value) + "</td>" +
-            "<td>" + escapeHtml(r.range) + "</td></tr>";
-        }}).join("") : '<tr><td colspan="5">No vital sign or laboratory observations in active document.</td></tr>';
-      }} else {{
-        head.innerHTML = "<tr><th>Category</th><th>Clinical Activity</th><th>Terminology Code</th><th>Detail</th><th>Date</th></tr>";
-        body.innerHTML = rows.length ? rows.map(function (r) {{
-          return "<tr>" +
-            "<td>" + renderBadgeHtml(r.kind, r.state) + "</td>" +
-            '<td class="prose-cell">' + escapeHtml(r.name) + "</td>" +
-            "<td>" + escapeHtml(r.code) + "</td>" +
-            '<td class="prose-cell">' + escapeHtml(r.detail) + "</td>" +
-            "<td>" + escapeHtml(r.date) + "</td></tr>";
-        }}).join("") : '<tr><td colspan="5">No procedures, immunizations, or encounters in active document.</td></tr>';
-      }}
+      head.innerHTML = schema.head;
+      body.innerHTML = rows.length
+        ? rows.map(schema.row).join("")
+        : '<tr><td colspan="5">' + schema.empty + "</td></tr>";
     }}
+
+    const VALIDATION_STATUS_CLASS = {{ PASS: "passing", WARN: "warning", CRITICAL: "critical" }};
 
     function renderValidationAndProvenance() {{
       const doc = getActiveDoc();
@@ -3494,7 +3536,7 @@ def _render_dashboard_html(
 
       const vBody = document.getElementById("validation-table-body");
       vBody.innerHTML = (doc.validation_records || []).map(function (vr) {{
-        const cls = vr.status === "PASS" ? "passing" : (vr.status === "WARN" ? "warning" : "critical");
+        const cls = VALIDATION_STATUS_CLASS[vr.status] || "critical";
         return "<tr>" +
           '<td class="prose-cell"><div>' + escapeHtml(vr.check) + '</div><div class="mono" style="font-size:10.5px;color:var(--text-secondary)">' + escapeHtml(vr.xpath) + "</div></td>" +
           "<td>" + renderBadgeHtml(vr.status, cls) + "</td>" +
@@ -3514,6 +3556,57 @@ def _render_dashboard_html(
     // =========================================================================
     // 9. C-CDA TO JSON MAPPING INSPECTOR, SEARCH & TERMINOLOGY MATRIX
     // =========================================================================
+    const DEDICATED_SECTION_KEYS = {{
+      allergies: true,
+      medications: true,
+      discharge_medications: true,
+      medications_administered: true,
+      problems: true,
+      discharge_diagnoses: true,
+      admission_diagnoses: true,
+      vital_signs: true,
+      results: true,
+      immunizations: true,
+      encounters: true,
+      procedures: true
+    }};
+
+    (BUNDLE.mapping_sections || []).forEach(function (s) {{
+      (s.fields || []).forEach(function (f) {{
+        f._searchText = (f.xml_path + " " + f.json_path + " " + f.data_type + " " + f.code_system + " " + f.description + " " + f.rules).toLowerCase();
+      }});
+    }});
+
+    function getLiveJsonForSection(d, secId) {{
+      if (!d._liveJsonCache) d._liveJsonCache = {{}};
+      if (Object.prototype.hasOwnProperty.call(d._liveJsonCache, secId)) {{
+        return d._liveJsonCache[secId];
+      }}
+      const pd = d.parsed_data || {{}};
+      const secs = pd.sections || {{}};
+      let payload;
+      if (secId === "full_files") payload = pd;
+      else if (secId === "header_demographics") payload = {{ document_meta: pd.document_meta, patient: pd.patient }};
+      else if (secId === "allergies") payload = secs.allergies || {{ info: "No allergies section in active document" }};
+      else if (secId === "medications") payload = secs.medications || secs.discharge_medications || secs.medications_administered || {{ info: "No medications section" }};
+      else if (secId === "problems") payload = secs.problems || secs.discharge_diagnoses || secs.admission_diagnoses || {{ info: "No problems section" }};
+      else if (secId === "vital_signs") payload = secs.vital_signs || {{ info: "No vital signs section" }};
+      else if (secId === "results") payload = secs.results || {{ info: "No lab results section" }};
+      else if (secId === "immunizations") payload = secs.immunizations || {{ info: "No immunizations section" }};
+      else if (secId === "encounters_procedures") payload = {{ encounters: secs.encounters || null, procedures: secs.procedures || null }};
+      else if (secId === "social_history_plan") {{
+        payload = {{}};
+        Object.keys(secs).forEach(function (k) {{
+          if (!DEDICATED_SECTION_KEYS[k] && secs[k]) payload[k] = secs[k];
+        }});
+      }} else {{
+        payload = pd;
+      }}
+      const formatted = JSON.stringify(payload, null, 2);
+      d._liveJsonCache[secId] = formatted;
+      return formatted;
+    }}
+
     function renderMappingInspector() {{
       const doc = getActiveDoc();
       const sections = BUNDLE.mapping_sections || [];
@@ -3521,6 +3614,7 @@ def _render_dashboard_html(
 
       const q = state.searchQuery.trim();
       const qLow = q.toLowerCase();
+      const qRe = q ? new RegExp(escapeRegExp(q), "gi") : null;
 
       const dualCode = document.getElementById("dual-code-workspace");
       const rulesContainer = document.getElementById("mapping-rules-container");
@@ -3542,7 +3636,7 @@ def _render_dashboard_html(
           const cnt = (cs.codes || []).length;
           const stClass = cnt > 0 ? "passing" : "";
           const codeListHtml = cnt > 0
-            ? cs.codes.map(function (c) {{ return '<span class="status-token" style="margin:2px 4px 2px 0;color:var(--text-primary)">' + highlightRawText(c, q) + "</span>"; }}).join("")
+            ? cs.codes.map(function (c) {{ return '<span class="status-token" style="margin:2px 4px 2px 0;color:var(--text-primary)">' + highlightRawText(c, qRe) + "</span>"; }}).join("")
             : '<span style="color:var(--text-secondary)">0 occurrences in active file</span>';
           return "<tr>" +
             '<td style="font-weight:600">' + escapeHtml(cs.name) + "</td>" +
@@ -3561,51 +3655,6 @@ def _render_dashboard_html(
       const sec = sections.find(function (s) {{ return s.id === state.mapTab; }}) || sections[0];
       const isFull = sec.id === "full_files";
 
-      const DEDICATED_SECTION_KEYS = {{
-        allergies: true,
-        medications: true,
-        discharge_medications: true,
-        medications_administered: true,
-        problems: true,
-        discharge_diagnoses: true,
-        admission_diagnoses: true,
-        vital_signs: true,
-        results: true,
-        immunizations: true,
-        encounters: true,
-        procedures: true
-      }};
-
-      function getLiveJsonForSection(d, secId) {{
-        if (!d._liveJsonCache) d._liveJsonCache = {{}};
-        if (Object.prototype.hasOwnProperty.call(d._liveJsonCache, secId)) {{
-          return d._liveJsonCache[secId];
-        }}
-        const pd = d.parsed_data || {{}};
-        const secs = pd.sections || {{}};
-        let payload;
-        if (secId === "full_files") payload = pd;
-        else if (secId === "header_demographics") payload = {{ document_meta: pd.document_meta, patient: pd.patient }};
-        else if (secId === "allergies") payload = secs.allergies || {{ info: "No allergies section in active document" }};
-        else if (secId === "medications") payload = secs.medications || secs.discharge_medications || secs.medications_administered || {{ info: "No medications section" }};
-        else if (secId === "problems") payload = secs.problems || secs.discharge_diagnoses || secs.admission_diagnoses || {{ info: "No problems section" }};
-        else if (secId === "vital_signs") payload = secs.vital_signs || {{ info: "No vital signs section" }};
-        else if (secId === "results") payload = secs.results || {{ info: "No lab results section" }};
-        else if (secId === "immunizations") payload = secs.immunizations || {{ info: "No immunizations section" }};
-        else if (secId === "encounters_procedures") payload = {{ encounters: secs.encounters || null, procedures: secs.procedures || null }};
-        else if (secId === "social_history_plan") {{
-          payload = {{}};
-          Object.keys(secs).forEach(function (k) {{
-            if (!DEDICATED_SECTION_KEYS[k] && secs[k]) payload[k] = secs[k];
-          }});
-        }} else {{
-          payload = pd;
-        }}
-        const formatted = JSON.stringify(payload, null, 2);
-        d._liveJsonCache[secId] = formatted;
-        return formatted;
-      }}
-
       const xmlSource = isFull ? doc.raw_xml : sec.xml_snippet;
       const jsonSource = (isFull || state.useLiveJsonSlice)
         ? getLiveJsonForSection(doc, sec.id)
@@ -3621,8 +3670,8 @@ def _render_dashboard_html(
         '<div class="mono">LOINC: ' + escapeHtml(isFull ? doc.doc_loinc : sec.loinc) +
         ' | Template: ' + escapeHtml(isFull ? doc.filename : sec.cda_template) + '</div>';
 
-      const xmlHl = highlightAndCount(xmlSource, q);
-      const jsonHl = highlightAndCount(jsonSource, q);
+      const xmlHl = highlightAndCount(xmlSource, qRe);
+      const jsonHl = highlightAndCount(jsonSource, qRe);
       document.querySelector("#xml-code-pre code").innerHTML = xmlHl.html;
       document.querySelector("#json-code-pre code").innerHTML = jsonHl.html;
 
@@ -3632,8 +3681,7 @@ def _render_dashboard_html(
         fieldsToRender = [];
         sections.forEach(function (s) {{
           (s.fields || []).forEach(function (f) {{
-            const hay = (f.xml_path + " " + f.json_path + " " + f.data_type + " " + f.code_system + " " + f.description + " " + f.rules).toLowerCase();
-            if (hay.indexOf(qLow) !== -1) {{
+            if ((f._searchText || "").indexOf(qLow) !== -1) {{
               fieldsToRender.push(f);
             }}
           }});
@@ -3649,13 +3697,13 @@ def _render_dashboard_html(
       }} else {{
         rBody.innerHTML = fieldsToRender.map(function (f) {{
           return "<tr>" +
-            '<td style="color:var(--viz-teal)">' + highlightRawText(f.xml_path, q) + "</td>" +
-            '<td style="color:var(--viz-emerald)">' + highlightRawText(f.json_path, q) + "</td>" +
+            '<td style="color:var(--viz-teal)">' + highlightRawText(f.xml_path, qRe) + "</td>" +
+            '<td style="color:var(--viz-emerald)">' + highlightRawText(f.json_path, qRe) + "</td>" +
             "<td>" + escapeHtml(f.data_type) + "</td>" +
-            "<td>" + highlightRawText(f.code_system, q) + "</td>" +
-            '<td class="prose-cell"><div>' + highlightRawText(f.description, q) +
+            "<td>" + highlightRawText(f.code_system, qRe) + "</td>" +
+            '<td class="prose-cell"><div>' + highlightRawText(f.description, qRe) +
             '</div><div style="color:var(--text-secondary);font-size:11.5px;margin-top:2px">Rule: ' +
-            highlightRawText(f.rules, q) + "</div></td></tr>";
+            highlightRawText(f.rules, qRe) + "</div></td></tr>";
         }}).join("");
       }}
 
@@ -3990,14 +4038,13 @@ def _render_dashboard_html(
         const nameEl = patEl.getElementsByTagName("name")[0];
         if (nameEl) {{
           const parts = [];
-          const prefixes = nameEl.getElementsByTagName("prefix");
-          const givens = nameEl.getElementsByTagName("given");
-          const families = nameEl.getElementsByTagName("family");
-          const suffixes = nameEl.getElementsByTagName("suffix");
-          for (let i = 0; i < prefixes.length; i++) if (prefixes[i].textContent.trim()) parts.push(prefixes[i].textContent.trim());
-          for (let i = 0; i < givens.length; i++) if (givens[i].textContent.trim()) parts.push(givens[i].textContent.trim());
-          for (let i = 0; i < families.length; i++) if (families[i].textContent.trim()) parts.push(families[i].textContent.trim());
-          for (let i = 0; i < suffixes.length; i++) if (suffixes[i].textContent.trim()) parts.push(suffixes[i].textContent.trim());
+          ["prefix", "given", "family", "suffix"].forEach(function (tag) {{
+            const els = nameEl.getElementsByTagName(tag);
+            for (let i = 0; i < els.length; i++) {{
+              const txt = els[i].textContent.trim();
+              if (txt) parts.push(txt);
+            }}
+          }});
           pName = parts.length > 0 ? parts.join(" ") : (nameEl.textContent || "").replace(/\\s+/g, " ").trim();
         }}
       }}
@@ -4152,22 +4199,26 @@ def _render_dashboard_html(
         renderMappingInspector();
       }});
 
+      let searchTimer = null;
       document.getElementById("search-input").addEventListener("input", function (e) {{
         state.searchQuery = e.target.value || "";
-        // Auto-switch mapping tab if query directly names a section
-        const q = state.searchQuery.trim().toLowerCase();
-        if (q) {{
-          const hitSec = (BUNDLE.mapping_sections || []).find(function (s) {{
-            return s.title.toLowerCase().indexOf(q) !== -1 || s.id.toLowerCase().indexOf(q) !== -1;
-          }});
-          if (hitSec && state.mapTab !== "vocabulary_matrix") {{
-            state.mapTab = hitSec.id;
-            document.querySelectorAll("[data-map-tab]").forEach(function (b) {{
-              b.classList.toggle("active", b.getAttribute("data-map-tab") === state.mapTab);
+        clearTimeout(searchTimer);
+        searchTimer = setTimeout(function () {{
+          // Auto-switch mapping tab if query directly names a section
+          const q = state.searchQuery.trim().toLowerCase();
+          if (q) {{
+            const hitSec = (BUNDLE.mapping_sections || []).find(function (s) {{
+              return s.title.toLowerCase().indexOf(q) !== -1 || s.id.toLowerCase().indexOf(q) !== -1;
             }});
+            if (hitSec && state.mapTab !== "vocabulary_matrix") {{
+              state.mapTab = hitSec.id;
+              document.querySelectorAll("[data-map-tab]").forEach(function (b) {{
+                b.classList.toggle("active", b.getAttribute("data-map-tab") === state.mapTab);
+              }});
+            }}
           }}
-        }}
-        renderMappingInspector();
+          renderMappingInspector();
+        }}, 120);
       }});
 
       function bindCopy(btnId, preSelector) {{
@@ -4216,7 +4267,6 @@ def _render_dashboard_html(
 
     document.addEventListener("DOMContentLoaded", function () {{
       populateDocumentSelector();
-      populateMoleculeSelector();
       initGraphInteractions();
       init3DRenderer();
       bindControls();

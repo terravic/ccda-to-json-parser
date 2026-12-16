@@ -46,22 +46,42 @@ def _valid_calendar_and_time(
     minute: Optional[int] = None,
     second: Optional[int] = None,
 ) -> bool:
-    if year < 1:
-        return False
-    if month is not None and not (1 <= month <= 12):
-        return False
-    if day is not None:
-        try:
-            datetime.date(year, month or 0, day)
-        except ValueError:
-            return False
-    if hour is not None and not (0 <= hour <= 23):
-        return False
-    if minute is not None and not (0 <= minute <= 59):
-        return False
-    if second is not None and not (0 <= second <= 59):
+    try:
+        datetime.datetime(
+            year,
+            1 if month is None else month,
+            1 if day is None else day,
+            0 if hour is None else hour,
+            0 if minute is None else minute,
+            0 if second is None else second,
+        )
+    except ValueError:
         return False
     return True
+
+
+def _parse_hl7_timezone(
+    tz_sign: Optional[str],
+    tz_raw: Optional[str],
+    tz_z: Optional[str],
+    digits_len: int,
+) -> Optional[str]:
+    """Validate and format an HL7 timezone suffix, returning None when invalid."""
+    if not tz_z and not (tz_sign and tz_raw):
+        return ""
+    # Timezone offsets are only valid when at least YYYYMMDD is specified
+    if digits_len < 8:
+        return None
+    if tz_z:
+        return "Z"
+    assert tz_sign is not None and tz_raw is not None
+    tz_h = int(tz_raw[:2])
+    tz_m = int(tz_raw[2:]) if len(tz_raw) == 4 else 0
+    if not (0 <= tz_h <= 23 and 0 <= tz_m <= 59):
+        return None
+    if tz_sign == "+" and tz_h == 0 and tz_m == 0:
+        return "Z"
+    return f"{tz_sign}{tz_h:02d}:{tz_m:02d}"
 
 
 def is_valid_iso_date_or_ts(val: Optional[str]) -> bool:
@@ -122,23 +142,9 @@ def parse_hl7_date(ts_str: Optional[str]) -> Optional[str]:
     if millis and length < 14:
         return ts_str
 
-    # Timezone offsets are only valid when at least YYYYMMDD is specified
-    tz_part = ""
-    if tz_z:
-        if length < 8:
-            return ts_str
-        tz_part = "Z"
-    elif tz_sign and tz_raw:
-        if length < 8:
-            return ts_str
-        tz_h = int(tz_raw[:2])
-        tz_m = int(tz_raw[2:]) if len(tz_raw) == 4 else 0
-        if not (0 <= tz_h <= 23 and 0 <= tz_m <= 59):
-            return ts_str
-        if tz_sign == "+" and tz_h == 0 and tz_m == 0:
-            tz_part = "Z"
-        else:
-            tz_part = f"{tz_sign}{tz_h:02d}:{tz_m:02d}"
+    tz_part = _parse_hl7_timezone(tz_sign, tz_raw, tz_z, length)
+    if tz_part is None:
+        return ts_str
 
     year = int(digits[0:4])
     month = int(digits[4:6]) if length >= 6 else None

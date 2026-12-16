@@ -9,30 +9,20 @@ import os
 import sys
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
-# Support standalone execution
-if __package__ is None or __package__ == "":
+# Support standalone execution (`python3 src/ccda_parser/cli.py`)
+if not __package__:
     sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    from ccda_parser.parser import (
-        MEDICATION_SECTION_KEYS,
-        PROBLEM_SECTION_KEYS,
-        collect_panel_items,
-        collect_section_items,
-        parse_ccda,
-        parse_ccda_file,
-    )
-    from ccda_parser.utils.xml_utils import CCDA_FILE_EXTENSIONS, safe_relpath
-    from ccda_parser.visualizer import generate_patient_dashboard_html, generate_workspace_dashboard_html
-else:
-    from .parser import (
-        MEDICATION_SECTION_KEYS,
-        PROBLEM_SECTION_KEYS,
-        collect_panel_items,
-        collect_section_items,
-        parse_ccda,
-        parse_ccda_file,
-    )
-    from .utils.xml_utils import CCDA_FILE_EXTENSIONS, safe_relpath
-    from .visualizer import generate_patient_dashboard_html, generate_workspace_dashboard_html
+
+from ccda_parser.parser import (
+    MEDICATION_SECTION_KEYS,
+    PROBLEM_SECTION_KEYS,
+    collect_panel_items,
+    collect_section_items,
+    parse_ccda,
+    parse_ccda_file,
+)
+from ccda_parser.utils.xml_utils import CCDA_FILE_EXTENSIONS, safe_relpath
+from ccda_parser.visualizer import generate_patient_dashboard_html, generate_workspace_dashboard_html
 
 
 def _resolve_batch_html_path(html_report_arg: str, base_name: str, total_files: int) -> str:
@@ -352,102 +342,106 @@ def _format_allergy_row(entry: Dict[str, Any]) -> List[Any]:
     ]
 
 
+def _format_medication_row(entry: Dict[str, Any]) -> List[Any]:
+    med = entry.get("medication") or {}
+    dr = entry.get("date_range")
+    return [
+        med.get("display_name") or med.get("original_text", ""),
+        med.get("code", ""),
+        med.get("code_system_name", ""),
+        entry.get("status", ""),
+        (entry.get("dose") or {}).get("formatted", ""),
+        (entry.get("route") or {}).get("display_name", ""),
+        (entry.get("schedule") or {}).get("period", {}).get("human_readable", ""),
+        dr.get("low", "") if isinstance(dr, dict) else "",
+        dr.get("high", "") if isinstance(dr, dict) else "",
+    ]
+
+
+def _format_problem_row(entry: Dict[str, Any]) -> List[Any]:
+    prob = entry.get("problem") or {}
+    eff_time = entry.get("effective_time")
+    return [
+        prob.get("display_name") or prob.get("original_text", ""),
+        prob.get("code", ""),
+        prob.get("code_system_name", ""),
+        entry.get("status", ""),
+        eff_time.get("low") if isinstance(eff_time, dict) else str(eff_time or ""),
+        (entry.get("age_at_onset") or {}).get("formatted", ""),
+    ]
+
+
+def _format_vital_row(entry: Dict[str, Any]) -> List[Any]:
+    vital_code = entry.get("vital_sign") or {}
+    val, unit = _extract_value_and_unit(entry.get("value"))
+    return [
+        vital_code.get("display_name", ""),
+        vital_code.get("code", ""),
+        val,
+        unit,
+        (entry.get("interpretation") or {}).get("display_name", ""),
+        entry.get("date", ""),
+    ]
+
+
+def _format_result_row(entry: Dict[str, Any]) -> List[Any]:
+    test = entry.get("test") or {}
+    val, unit = _extract_value_and_unit(entry.get("value"))
+    return [
+        test.get("display_name", ""),
+        test.get("code", ""),
+        val,
+        unit,
+        (entry.get("interpretation") or {}).get("display_name", ""),
+        entry.get("reference_range", ""),
+        entry.get("date", ""),
+    ]
+
+
 def export_to_csv(data: Dict[str, Any], output_dir: str) -> None:
     """Export clinical entries from sections into CSV files (supporting duplicate canonical sections)."""
     os.makedirs(output_dir, exist_ok=True)
     sections = data.get("sections", {})
 
-    allergies = collect_section_items(sections, ("allergies",), "entries")
-    if allergies:
-        _write_csv(
-            os.path.join(output_dir, "allergies.csv"),
+    csv_specs = (
+        (
+            "allergies.csv",
             ["Substance", "Code", "CodeSystem", "Status", "Severity", "Reactions"],
-            (_format_allergy_row(entry) for entry in allergies),
-        )
-
-    medications = collect_section_items(sections, MEDICATION_SECTION_KEYS, "entries")
-    if medications:
-        med_rows = []
-        for entry in medications:
-            med = entry.get("medication") or {}
-            dr = entry.get("date_range")
-            med_rows.append([
-                med.get("display_name") or med.get("original_text", ""),
-                med.get("code", ""),
-                med.get("code_system_name", ""),
-                entry.get("status", ""),
-                (entry.get("dose") or {}).get("formatted", ""),
-                (entry.get("route") or {}).get("display_name", ""),
-                (entry.get("schedule") or {}).get("period", {}).get("human_readable", ""),
-                dr.get("low", "") if isinstance(dr, dict) else "",
-                dr.get("high", "") if isinstance(dr, dict) else "",
-            ])
-        _write_csv(
-            os.path.join(output_dir, "medications.csv"),
+            collect_section_items(sections, ("allergies",), "entries"),
+            _format_allergy_row,
+        ),
+        (
+            "medications.csv",
             ["Medication", "Code", "CodeSystem", "Status", "Dose", "Route", "Schedule", "Start Date", "End Date"],
-            med_rows,
-        )
-
-    problems = collect_section_items(sections, PROBLEM_SECTION_KEYS, "entries")
-    if problems:
-        prob_rows = []
-        for entry in problems:
-            prob = entry.get("problem") or {}
-            eff_time = entry.get("effective_time")
-            prob_rows.append([
-                prob.get("display_name") or prob.get("original_text", ""),
-                prob.get("code", ""),
-                prob.get("code_system_name", ""),
-                entry.get("status", ""),
-                eff_time.get("low") if isinstance(eff_time, dict) else str(eff_time or ""),
-                (entry.get("age_at_onset") or {}).get("formatted", ""),
-            ])
-        _write_csv(
-            os.path.join(output_dir, "problems.csv"),
+            collect_section_items(sections, MEDICATION_SECTION_KEYS, "entries"),
+            _format_medication_row,
+        ),
+        (
+            "problems.csv",
             ["Condition/Problem", "Code", "CodeSystem", "Status", "Onset Date", "Age At Onset"],
-            prob_rows,
-        )
-
-    vitals = collect_panel_items(sections, ("vital_signs",), "measurements")
-    if vitals:
-        vital_rows = []
-        for entry in vitals:
-            vital_code = entry.get("vital_sign") or {}
-            val, unit = _extract_value_and_unit(entry.get("value"))
-            vital_rows.append([
-                vital_code.get("display_name", ""),
-                vital_code.get("code", ""),
-                val,
-                unit,
-                (entry.get("interpretation") or {}).get("display_name", ""),
-                entry.get("date", ""),
-            ])
-        _write_csv(
-            os.path.join(output_dir, "vital_signs.csv"),
+            collect_section_items(sections, PROBLEM_SECTION_KEYS, "entries"),
+            _format_problem_row,
+        ),
+        (
+            "vital_signs.csv",
             ["Vital Sign", "Code", "Value", "Unit", "Interpretation", "Date"],
-            vital_rows,
-        )
-
-    results = collect_panel_items(sections, ("results",), "results")
-    if results:
-        result_rows = []
-        for entry in results:
-            test = entry.get("test") or {}
-            val, unit = _extract_value_and_unit(entry.get("value"))
-            result_rows.append([
-                test.get("display_name", ""),
-                test.get("code", ""),
-                val,
-                unit,
-                (entry.get("interpretation") or {}).get("display_name", ""),
-                entry.get("reference_range", ""),
-                entry.get("date", ""),
-            ])
-        _write_csv(
-            os.path.join(output_dir, "lab_results.csv"),
+            collect_panel_items(sections, ("vital_signs",), "measurements"),
+            _format_vital_row,
+        ),
+        (
+            "lab_results.csv",
             ["Test Name", "LOINC Code", "Result Value", "Unit", "Interpretation", "Reference Range", "Date"],
-            result_rows,
-        )
+            collect_panel_items(sections, ("results",), "results"),
+            _format_result_row,
+        ),
+    )
+    for filename, headers, entries, formatter in csv_specs:
+        if entries:
+            _write_csv(
+                os.path.join(output_dir, filename),
+                headers,
+                (formatter(entry) for entry in entries),
+            )
 
 
 if __name__ == "__main__":

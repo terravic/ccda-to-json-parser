@@ -14,6 +14,7 @@ import xml.etree.ElementTree as ET
 # Ensure src is in Python path
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 
+from ccda_parser.utils.code_utils import PLACEHOLDER_DOC_CODE, US_REALM_HEADER_OID
 from ccda_parser.utils.date_utils import is_valid_iso_date_or_ts, parse_hl7_date
 from ccda_parser.utils.xml_utils import (
     find_child,
@@ -25,9 +26,6 @@ from ccda_parser.utils.xml_utils import (
     has_template_id,
     parse_xml,
 )
-
-_US_REALM_HEADER_OID = "2.16.840.1.113883.10.20.22.1.1"
-_PLACEHOLDER_DOC_CODE = "00000-0"
 
 
 def _validate_patient(root: ET.Element, errors: List[str], warnings: List[str]) -> None:
@@ -93,8 +91,8 @@ def validate_ccda_file(xml_path: str) -> Dict[str, Any]:
         errors.append(f"Root tag must be 'ClinicalDocument', found '{root.tag}'")
 
     # Check US Realm Header Template ID (exact root OID match)
-    if not has_template_id(get_template_ids(root), _US_REALM_HEADER_OID):
-        warnings.append(f"Missing standard US Realm Header templateId ({_US_REALM_HEADER_OID})")
+    if not has_template_id(get_template_ids(root), US_REALM_HEADER_OID):
+        warnings.append(f"Missing standard US Realm Header templateId ({US_REALM_HEADER_OID})")
     else:
         info.append("Found US Realm Header templateId")
 
@@ -103,8 +101,8 @@ def validate_ccda_file(xml_path: str) -> Dict[str, Any]:
     doc_code = get_attr(code_el, "code")
     if not doc_code:
         warnings.append("Missing or empty document type <code code='...'/> element in header")
-    elif doc_code.strip() == _PLACEHOLDER_DOC_CODE:
-        errors.append(f"Invalid placeholder document type code '{_PLACEHOLDER_DOC_CODE}' in header")
+    elif doc_code.strip() == PLACEHOLDER_DOC_CODE:
+        errors.append(f"Invalid placeholder document type code '{PLACEHOLDER_DOC_CODE}' in header")
     else:
         disp_name = get_attr(code_el, "displayName") or ""
         info.append(f"Document Code: {doc_code} ({disp_name})")
@@ -142,23 +140,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         print("=" * 60)
         print(f" Status: {'VALID C-CDA' if report['valid'] else 'INVALID / ERRORS FOUND'}\n")
 
-        if report["errors"]:
-            print(" ERRORS:")
-            for err in report["errors"]:
-                print(f"  [ERROR] {err}")
-            print()
-
-        if report["warnings"]:
-            print(" WARNINGS:")
-            for warn in report["warnings"]:
-                print(f"  [WARN]  {warn}")
-            print()
-
-        if report["info"]:
-            print(" DETAILS:")
-            for detail in report["info"]:
-                print(f"  [INFO]  {detail}")
-            print()
+        for key, heading, tag in (
+            ("errors", "ERRORS", "[ERROR]"),
+            ("warnings", "WARNINGS", "[WARN] "),
+            ("info", "DETAILS", "[INFO] "),
+        ):
+            if report[key]:
+                print(f" {heading}:")
+                for item in report[key]:
+                    print(f"  {tag} {item}")
+                print()
 
         print("=" * 60 + "\n")
 

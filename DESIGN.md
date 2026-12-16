@@ -13,7 +13,7 @@ This document defines the visual, structural, and technical specifications for s
 | **Container Layout** | Single-level bento-style grid organization. | Partition panes using flat grid cells and thin dividers rather than nested card-in-card containers. |
 | **Status Indicators** | High-signal state reporting. | Highlight warning, error, or critical states explicitly; render nominal items using standard monospaced or muted tokens. |
 | **Background Surfaces** | Uncluttered viewport backgrounds for node maps and workspaces. | Reserve gridlines strictly for quantitative chart axes and coordinate plots. |
-| **Control Surfaces** | Text-based section headers and segmented action controls. | Use typographic hierarchy for card and section titles and concise text labels (`Light`, `Dark`, `System`) for interactive controls. |
+| **Control Surfaces** | Text-based section headers and icon-only segmented theme controls. | Use typographic hierarchy for card and section titles and icon-only inline SVG buttons (`Light`, `Dark`, `System` via `title`/`aria-label`) for the segmented theme selector. |
 
 ---
 
@@ -30,10 +30,10 @@ This document defines the visual, structural, and technical specifications for s
 
 The dashboard natively supports a light mode, a high-contrast dark mode, and an automatic system mode that follows the operating system appearance preference.
 
-* **Segmented Theme Selector:** The theme switcher in the top navigation bar is a compact segmented control consisting of three text-labeled buttons placed side by side:
-  * **Light Mode (`#theme-btn-light`):** Text label `Light` (`title="Light Theme"`, `aria-label="Light Theme"`, `data-theme-mode="light"`).
-  * **Dark Mode (`#theme-btn-dark`):** Text label `Dark` (`title="Dark Theme"`, `aria-label="Dark Theme"`, `data-theme-mode="dark"`).
-  * **System Mode (`#theme-btn-system`):** Text label `System` (`title="System Theme"`, `aria-label="System Theme"`, `data-theme-mode="system"`).
+* **Segmented Theme Selector:** The theme switcher in the top navigation bar is a compact segmented control (`role="group"`, `aria-label="Color theme"`) consisting of three icon-only inline SVG buttons placed side by side with zero visible text:
+  * **Light Mode (`#theme-btn-light`):** Sun inline SVG icon (`title="Light theme"`, `aria-label="Light theme"`, `data-theme-mode="light"`).
+  * **Dark Mode (`#theme-btn-dark`):** Moon inline SVG icon (`title="Dark theme"`, `aria-label="Dark theme"`, `data-theme-mode="dark"`).
+  * **System Mode (`#theme-btn-system`):** Monitor inline SVG icon (`title="System theme"`, `aria-label="System theme"`, `data-theme-mode="system"`).
   * Each button highlights the active mode via the `active` class and `aria-pressed="true"`, and persists the selected mode (`light`, `dark`, or `system`) in `localStorage`.
 * **System Theme Detection:**
   * **Browser Layer:** When `system` mode is selected, resolve the active theme via `window.matchMedia('(prefers-color-scheme: dark)')` and register a `'change'` listener so operating system appearance changes update the interface in real time.

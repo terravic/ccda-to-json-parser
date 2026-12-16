@@ -5,11 +5,11 @@ Core C-CDA (Consolidated Clinical Document Architecture) to JSON Parser Engine.
 from collections import ChainMap
 import logging
 import os
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
+from typing import Any, Dict, FrozenSet, Iterable, List, Mapping, Optional, Tuple, Union
 import xml.etree.ElementTree as ET
 
 from .sections import KNOWN_SECTION_TYPES, identify_section_type, parse_header, parse_section
-from .utils.narrative_utils import build_id_reference_map
+from .utils.narrative_utils import build_scoped_id_reference_maps
 from .utils.xml_utils import (
     find_child,
     find_children,
@@ -134,7 +134,7 @@ def build_clinical_summary(patient: Dict[str, Any], sections: Dict[str, Any]) ->
 def _normalize_sections_filter(
     sections_filter: Optional[Iterable[str]],
     available_keys: Iterable[str],
-) -> Optional[List[str]]:
+) -> Optional[FrozenSet[str]]:
     if sections_filter is None:
         return None
     normalized = [str(s).strip().lower() for s in sections_filter if str(s).strip()]
@@ -144,7 +144,19 @@ def _normalize_sections_filter(
     unknown = [s for s in normalized if s not in allowed]
     if unknown:
         raise ValueError(f"Unknown section filter(s): {', '.join(unknown)}")
-    return normalized
+    return frozenset(normalized)
+
+
+def _resolve_document_root(root: ET.Element, strict: bool) -> ET.Element:
+    if root.tag.lower() == "clinicaldocument":
+        return root
+    found_doc = root.find(".//ClinicalDocument") or root.find(".//clinicaldocument")
+    if found_doc is not None:
+        return found_doc
+    if strict:
+        raise ValueError(f"Root element '{root.tag}' is not 'ClinicalDocument'")
+    logger.warning("Root element '%s' is not 'ClinicalDocument'. Attempting best-effort parse.", root.tag)
+    return root
 
 
 class CCDAParser:
@@ -176,26 +188,14 @@ class CCDAParser:
         Parses a C-CDA XML source (file path, raw XML string/bytes, or ElementTree root)
         into a structured dictionary matching the C-CDA JSON schema.
         """
-        root = parse_xml(xml_source, strip_ns=True, is_file=is_file)
+        root = _resolve_document_root(parse_xml(xml_source, strip_ns=True, is_file=is_file), self.strict)
 
-        # Ensure it's a ClinicalDocument
-        if root.tag.lower() != "clinicaldocument":
-            found_doc = root.find(".//ClinicalDocument") or root.find(".//clinicaldocument")
-            if found_doc is not None:
-                root = found_doc
-            elif self.strict:
-                raise ValueError(f"Root element '{root.tag}' is not 'ClinicalDocument'")
-            else:
-                logger.warning(f"Root element '{root.tag}' is not 'ClinicalDocument'. Attempting best-effort parse.")
+        # Single-pass document + per-section ID reference map (section scope overrides duplicate local IDs)
+        doc_ref_map, section_ref_maps = build_scoped_id_reference_maps(root)
 
-        # Build document-wide reference lookup map; per-section maps override duplicate local IDs
-        doc_ref_map = build_id_reference_map(root)
-
-        # 1. Parse Header (Document Metadata & Patient Demographics)
         header_data = parse_header(root)
         patient_data = header_data.pop("patient", {})
 
-        # 2. Locate Sections (including nested subsections under structuredBody)
         sections_dict: Dict[str, Any] = {}
         all_sections_list: List[Dict[str, Any]] = []
 
@@ -207,18 +207,16 @@ class CCDAParser:
 
         # Identify section types and validate sections_filter before parsing excluded sections
         identified_sections = [(sec_el, identify_section_type(sec_el)) for sec_el in section_elements]
-        allowed_sections = _normalize_sections_filter(
+        allowed_set = _normalize_sections_filter(
             sections_filter,
             (sec_type for _, sec_type in identified_sections),
         )
-        allowed_set = set(allowed_sections) if allowed_sections is not None else None
 
-        # 3. Parse each included section with section-scoped reference priority (zero-copy ChainMap)
         for sec_el, sec_type in identified_sections:
             if allowed_set is not None and sec_type.lower() not in allowed_set:
                 continue
             try:
-                sec_ref_map = build_id_reference_map(sec_el)
+                sec_ref_map = section_ref_maps.get(id(sec_el))
                 effective_ref_map: Mapping[str, str] = (
                     ChainMap(sec_ref_map, doc_ref_map) if sec_ref_map else doc_ref_map
                 )
@@ -235,17 +233,15 @@ class CCDAParser:
                 _append_section(sections_dict, sec_type, parsed_section)
 
             except Exception as e:
-                logger.error(f"Error parsing section: {e}", exc_info=True)
+                logger.error("Error parsing section: %s", e, exc_info=True)
                 if self.strict:
                     raise
-                error_sec = {
+                all_sections_list.append({
                     "section_type": "error",
                     "error": str(e),
                     "title": "Error Section",
-                }
-                all_sections_list.append(error_sec)
+                })
 
-        # 4. Build Quick Clinical Summary
         summary = build_clinical_summary(patient_data, sections_dict)
 
         result: Dict[str, Any] = {
