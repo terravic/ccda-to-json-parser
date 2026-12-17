@@ -127,6 +127,8 @@ class TestXmlIngestionAndStrictMode(unittest.TestCase):
             parse_ccda_file("<ClinicalDocument><title>Inline</title></ClinicalDocument>")
 
     def test_dtd_entity_expansion_rejected(self):
+        from ccda_parser.utils import xml_utils
+
         xxe_xml = (
             '<?xml version="1.0"?>'
             '<!DOCTYPE foo [<!ENTITY lol "expanded">]>'
@@ -134,6 +136,38 @@ class TestXmlIngestionAndStrictMode(unittest.TestCase):
         )
         with self.assertRaises(Exception):
             parse_xml(xxe_xml, is_file=False)
+
+        # UTF-16LE / UTF-16BE / UTF-16-with-BOM DTD payloads must be rejected even without defusedxml
+        with mock.patch.object(xml_utils, "_SafeET", None):
+            for encoding in ("utf-16", "utf-16-le", "utf-16-be"):
+                xxe_bytes = (
+                    f'<?xml version="1.0" encoding="{encoding.upper()}"?>'
+                    '<!DOCTYPE foo [<!ENTITY lol "expanded">]>'
+                    "<ClinicalDocument><title>&lol;</title></ClinicalDocument>"
+                ).encode(encoding)
+                with self.subTest(encoding=encoding), self.assertRaises(ValueError):
+                    parse_xml(xxe_bytes, is_file=False)
+
+            # Valid UTF-16 XML and comments mentioning <!DOCTYPE must still parse
+            valid_utf16 = (
+                '<?xml version="1.0" encoding="UTF-16"?>'
+                "<!-- <!DOCTYPE not_real> -->"
+                "<ClinicalDocument><title>UTF16 OK</title></ClinicalDocument>"
+            ).encode("utf-16")
+            root = parse_xml(valid_utf16, is_file=False)
+            self.assertEqual(root.find("title").text, "UTF16 OK")
+
+        # When defusedxml is present, forbid_dtd=True must be enforced for parity
+        fake_safe = mock.Mock()
+        fake_safe.fromstring.return_value = ET.Element("ClinicalDocument")
+        with mock.patch.object(xml_utils, "_SafeET", fake_safe):
+            parse_xml("<ClinicalDocument/>", is_file=False)
+        fake_safe.fromstring.assert_called_once_with(
+            "<ClinicalDocument/>",
+            forbid_dtd=True,
+            forbid_entities=True,
+            forbid_external=True,
+        )
 
     def test_strip_namespaces_no_mutation_and_no_attr_clobber(self):
         raw = '<ns:ClinicalDocument xmlns:ns="urn:hl7-org:v3" xmlns:a="urn:a" type="local" a:type="namespaced"/>'
@@ -533,6 +567,49 @@ class TestDuplicateSectionsAndVisualizer(unittest.TestCase):
         self.assertEqual(obs_vals["SARS-CoV-2 PCR"], "True")
         self.assertEqual(obs_vals["Urine Color"], "Yellow")
 
+    def test_medication_pivl_point_value_and_non_dict_schedule_no_crash(self):
+        xml = """<ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <title>PIVL Edge</title>
+          <effectiveTime value="20230514"/>
+          <component><structuredBody><component><section>
+            <code code="10160-0"/>
+            <title>Medications</title>
+            <entry><substanceAdministration>
+              <statusCode code="active"/>
+              <effectiveTime xsi:type="PIVL_TS" value="20230514"/>
+              <consumable><manufacturedProduct><manufacturedMaterial>
+                <code code="860975" displayName="Metformin"/>
+              </manufacturedMaterial></manufacturedProduct></consumable>
+            </substanceAdministration></entry>
+          </section></component></structuredBody></component>
+        </ClinicalDocument>"""
+        data = parse_ccda(xml)
+        med_entry = data["sections"]["medications"]["entries"][0]
+        self.assertIsNone(med_entry["schedule"])
+        self.assertEqual(med_entry["effective_times"], ["2023-05-14"])
+
+        # Downstream CSV export and visualizer must also tolerate non-dict schedule / period: None
+        external_data = {
+            "document_meta": {"title": "External JSON"},
+            "patient": {"name": {"full_name": "Test"}},
+            "sections": {
+                "medications": {
+                    "entries": [
+                        {"medication": {"display_name": "Med A"}, "schedule": "q12h"},
+                        {"medication": {"display_name": "Med B"}, "schedule": {"period": None}},
+                    ]
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as td:
+            cli.export_to_csv(external_data, td)
+            with open(os.path.join(td, "medications.csv"), "r", encoding="utf-8") as f:
+                rows = list(csv.DictReader(f))
+            self.assertEqual([r["Schedule"] for r in rows], ["q12h", ""])
+
+        rec = viz.build_document_record(external_data, xml, "ext.xml")
+        self.assertEqual([r["schedule"] for r in rec["clinical_tables"]["medications"]], ["q12h", "-"])
+
     def test_patient_dashboard_isolation_title_and_script_escaping(self):
         data = {
             "document_meta": {
@@ -660,6 +737,7 @@ const sandbox = {
   setTimeout: () => 0,
   clearTimeout: () => {},
   requestAnimationFrame: () => 0,
+  URL,
   URLSearchParams,
   localStorage: {
     getItem: (k) => { if (throwStorage) throw new Error("blocked"); return Object.prototype.hasOwnProperty.call(storedPrefs, k) ? storedPrefs[k] : null; },
@@ -667,7 +745,7 @@ const sandbox = {
   },
   navigator: { clipboard: { writeText: () => Promise.reject(new Error("denied")) } },
   window: {
-    location: { protocol: "file:", search: "" },
+    location: { protocol: "file:", href: "file:///dashboard.html", origin: "null", search: "" },
     addEventListener: () => {},
     matchMedia: () => mqlMock
   },
@@ -728,7 +806,7 @@ vm.createContext(sandbox);
 // Expose internal parseUploadedFile & highlightRawText only via test hooks
 const instrumented = engineCode.replace(
   'document.addEventListener("DOMContentLoaded"',
-  'window.__TEST__ = { parseUploadedFile, highlightRawText, getActiveDoc }; document.addEventListener("DOMContentLoaded"'
+  'window.__TEST__ = { parseUploadedFile, highlightRawText, getActiveDoc, isAllowedSseEndpoint }; document.addEventListener("DOMContentLoaded"'
 );
 vm.runInContext(instrumented, sandbox);
 (docListeners["DOMContentLoaded"] || []).forEach(fn => fn());
@@ -844,6 +922,18 @@ mqlListeners.forEach(fn => fn({ matches: false }));
 assert.strictEqual(rootEl.getAttribute("data-theme"), "light");
 assert.strictEqual(getEl("theme-btn-system").getAttribute("aria-pressed"), "true");
 assert.strictEqual(getEl("theme-btn-system").classList.contains("active"), true);
+
+// 7. SSE endpoint allowlist must reject cross-origin/non-http URLs and allow same-origin/loopback
+const isAllowedSse = sandbox.window.__TEST__.isAllowedSseEndpoint;
+assert.strictEqual(isAllowedSse("https://evil.attacker/events", false), false);
+assert.strictEqual(isAllowedSse("javascript:alert(1)", false), false);
+assert.strictEqual(isAllowedSse("/events", false), false);
+assert.strictEqual(isAllowedSse("http://127.0.0.1:8765/events", false), true);
+assert.strictEqual(isAllowedSse("http://localhost:8765/events", false), true);
+sandbox.window.location = { protocol: "https:", href: "https://app.example/dashboard.html", origin: "https://app.example", search: "" };
+assert.strictEqual(isAllowedSse("/events", true), true);
+assert.strictEqual(isAllowedSse("https://app.example/custom-events", true), true);
+assert.strictEqual(isAllowedSse("https://evil.attacker/events", true), false);
 console.log("NODE_JS_TESTS_OK");
 """
         with tempfile.TemporaryDirectory() as td:

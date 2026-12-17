@@ -8,9 +8,9 @@ and nullFlavor / attribute extraction.
 import codecs
 import copy
 import os
-import re
 from typing import Dict, List, Optional, Tuple, Union
 import xml.etree.ElementTree as ET
+import xml.parsers.expat as _expat
 
 try:
     from defusedxml import ElementTree as _SafeET
@@ -18,8 +18,18 @@ except ImportError:
     _SafeET = None
 
 CCDA_FILE_EXTENSIONS: Tuple[str, ...] = (".xml", ".ccda", ".cda")
-_DTD_PATTERN = re.compile(r"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
-_DTD_BYTES_PATTERN = re.compile(rb"<!(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+
+
+class _PrologDone(Exception):
+    """Sentinel raised at root start tag to stop DTD prolog scanning early."""
+
+
+def _forbid_dtd_handler(*_args, **_kwargs) -> None:
+    raise ValueError("XML DOCTYPE/ENTITY declarations are forbidden for security reasons")
+
+
+def _stop_at_root_element(*_args) -> None:
+    raise _PrologDone()
 
 
 def safe_relpath(path: str, start: str) -> str:
@@ -42,15 +52,26 @@ def _read_xml_file(path: Union[str, os.PathLike]) -> bytes:
 
 
 def _reject_dtd(raw: Union[str, bytes]) -> None:
-    """Reject XML DOCTYPE/ENTITY declarations when defusedxml is unavailable."""
-    matched = _DTD_BYTES_PATTERN.search(raw) if isinstance(raw, bytes) else _DTD_PATTERN.search(raw)
-    if matched:
-        raise ValueError("XML DOCTYPE/ENTITY declarations are forbidden for security reasons")
+    """Reject XML DOCTYPE/ENTITY declarations across all encodings via expat prolog scan."""
+    parser = _expat.ParserCreate()
+    parser.StartDoctypeDeclHandler = _forbid_dtd_handler
+    parser.EntityDeclHandler = _forbid_dtd_handler
+    parser.UnparsedEntityDeclHandler = _forbid_dtd_handler
+    parser.NotationDeclHandler = _forbid_dtd_handler
+    parser.ExternalEntityRefHandler = _forbid_dtd_handler
+    parser.StartElementHandler = _stop_at_root_element
+    try:
+        parser.Parse(raw, True)
+    except _PrologDone:
+        return
+    except _expat.ExpatError:
+        # Defer syntax error reporting to ET.fromstring so callers receive ET.ParseError
+        return
 
 
 def _fromstring_safe(raw: Union[str, bytes]) -> ET.Element:
     if _SafeET is not None:
-        return _SafeET.fromstring(raw)
+        return _SafeET.fromstring(raw, forbid_dtd=True, forbid_entities=True, forbid_external=True)
     _reject_dtd(raw)
     return ET.fromstring(raw)
 

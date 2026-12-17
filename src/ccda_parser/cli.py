@@ -345,6 +345,9 @@ def _format_allergy_row(entry: Dict[str, Any]) -> List[Any]:
 def _format_medication_row(entry: Dict[str, Any]) -> List[Any]:
     med = entry.get("medication") or {}
     dr = entry.get("date_range")
+    sched = entry.get("schedule")
+    period = sched.get("period") if isinstance(sched, dict) else None
+    sched_str = period.get("human_readable", "") if isinstance(period, dict) else (sched if isinstance(sched, str) else "")
     return [
         med.get("display_name") or med.get("original_text", ""),
         med.get("code", ""),
@@ -352,7 +355,7 @@ def _format_medication_row(entry: Dict[str, Any]) -> List[Any]:
         entry.get("status", ""),
         (entry.get("dose") or {}).get("formatted", ""),
         (entry.get("route") or {}).get("display_name", ""),
-        (entry.get("schedule") or {}).get("period", {}).get("human_readable", ""),
+        sched_str,
         dr.get("low", "") if isinstance(dr, dict) else "",
         dr.get("high", "") if isinstance(dr, dict) else "",
     ]

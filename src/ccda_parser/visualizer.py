@@ -952,13 +952,20 @@ def _build_clinical_tables(
     for med_entry in ctx.medications:
         med = med_entry.get("medication") or {}
         nf = med.get("null_flavor")
+        sched = med_entry.get("schedule")
+        period = sched.get("period") if isinstance(sched, dict) else None
+        sched_label = (
+            period.get("human_readable")
+            if isinstance(period, dict)
+            else (sched if isinstance(sched, str) else None)
+        )
         meds_rows.append({
             "name": med.get("display_name") or (f"Uncoded Medication (nullFlavor={nf})" if nf else "Unspecified Entry"),
             "code": med.get("code") or nf or "-",
             "system": med.get("code_system_name") or ("HL7 NullFlavor" if nf else "-"),
             "dose": (med_entry.get("dose") or {}).get("formatted") or "-",
             "route": (med_entry.get("route") or {}).get("display_name") or "-",
-            "schedule": ((med_entry.get("schedule") or {}).get("period") or {}).get("human_readable") or "-",
+            "schedule": sched_label or "-",
             "status": med_entry.get("status") or "unknown",
             "state": "warning" if (nf or not med.get("code")) else "passing",
         })
@@ -4099,13 +4106,31 @@ def _render_dashboard_html(
       window.applyLiveDashboardUpdate(freshDoc);
     }}
 
+    function isAllowedSseEndpoint(rawUrl, isHttp) {{
+      if (!rawUrl || typeof rawUrl !== "string") return false;
+      try {{
+        const trimmed = rawUrl.trim();
+        if (!trimmed) return false;
+        if (!isHttp && !/^https?:\\/\\//i.test(trimmed)) return false;
+        const parsed = new URL(trimmed, isHttp ? window.location.href : undefined);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+        const host = parsed.hostname.toLowerCase();
+        if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {{
+          return true;
+        }}
+        return isHttp && parsed.origin === window.location.origin;
+      }} catch (e) {{
+        return false;
+      }}
+    }}
+
     function initSSEIfConfigured() {{
       if (typeof EventSource === "undefined") return;
       const params = new URLSearchParams(window.location.search);
       if (params.get("sse") === "off") return;
       const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
       const endpoint = params.get("sse") || window.__CCDA_SSE_ENDPOINT__ || (isHttp ? "/events" : "");
-      if (!endpoint) return;
+      if (!isAllowedSseEndpoint(endpoint, isHttp)) return;
 
       let openedOnce = false;
       const statusWrap = document.getElementById("stream-status");

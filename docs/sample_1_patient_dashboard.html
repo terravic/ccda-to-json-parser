@@ -2812,13 +2812,31 @@
       window.applyLiveDashboardUpdate(freshDoc);
     }
 
+    function isAllowedSseEndpoint(rawUrl, isHttp) {
+      if (!rawUrl || typeof rawUrl !== "string") return false;
+      try {
+        const trimmed = rawUrl.trim();
+        if (!trimmed) return false;
+        if (!isHttp && !/^https?:\/\//i.test(trimmed)) return false;
+        const parsed = new URL(trimmed, isHttp ? window.location.href : undefined);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+        const host = parsed.hostname.toLowerCase();
+        if (host === "localhost" || host === "127.0.0.1" || host === "::1" || host === "[::1]") {
+          return true;
+        }
+        return isHttp && parsed.origin === window.location.origin;
+      } catch (e) {
+        return false;
+      }
+    }
+
     function initSSEIfConfigured() {
       if (typeof EventSource === "undefined") return;
       const params = new URLSearchParams(window.location.search);
       if (params.get("sse") === "off") return;
       const isHttp = window.location.protocol === "http:" || window.location.protocol === "https:";
       const endpoint = params.get("sse") || window.__CCDA_SSE_ENDPOINT__ || (isHttp ? "/events" : "");
-      if (!endpoint) return;
+      if (!isAllowedSseEndpoint(endpoint, isHttp)) return;
 
       let openedOnce = false;
       const statusWrap = document.getElementById("stream-status");

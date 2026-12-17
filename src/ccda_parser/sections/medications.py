@@ -39,7 +39,7 @@ def _parse_medication_timing(sub_adm: ET.Element) -> Tuple[Optional[Any], Option
         if not parsed_eff:
             continue
         xsi_type = get_attr(eff_time, "type") or ""
-        if "pivl" in xsi_type.lower() or (isinstance(parsed_eff, dict) and "period" in parsed_eff):
+        if isinstance(parsed_eff, dict) and ("pivl" in xsi_type.lower() or "period" in parsed_eff):
             schedule = parsed_eff
         elif isinstance(parsed_eff, dict) and ("low" in parsed_eff or "high" in parsed_eff):
             date_range = parsed_eff
