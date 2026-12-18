@@ -13,7 +13,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(
 
 from ccda_parser import generate_patient_dashboard_html, parse_ccda_file
 from ccda_parser.cli import print_summary
-from ccda_parser.utils.xml_utils import CCDA_FILE_EXTENSIONS, safe_relpath
+from ccda_parser.utils.xml_utils import CCDA_FILE_EXTENSIONS, decode_xml_bytes, safe_relpath
 
 
 def main() -> int:
@@ -27,6 +27,7 @@ def main() -> int:
     sample_files = sorted(
         f for f in os.listdir(samples_dir)
         if f.lower().endswith(CCDA_FILE_EXTENSIONS)
+        and os.path.isfile(os.path.join(samples_dir, f))
     )
 
     print("=" * 70)
@@ -50,8 +51,8 @@ def main() -> int:
 
             # Generate dashboard for sample 1
             if "sample_1" in sf.lower():
-                with open(xml_path, "r", encoding="utf-8", errors="replace") as xf:
-                    raw_xml = xf.read()
+                with open(xml_path, "rb") as xf:
+                    raw_xml = decode_xml_bytes(xf.read())
                 dash_path = os.path.join(docs_dir, "sample_1_patient_dashboard.html")
                 dash_html = generate_patient_dashboard_html(parsed_data, raw_input=raw_xml, input_filename=sf)
                 with open(dash_path, "w", encoding="utf-8") as df:

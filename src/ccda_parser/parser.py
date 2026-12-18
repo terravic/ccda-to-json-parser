@@ -137,6 +137,8 @@ def _normalize_sections_filter(
 ) -> Optional[FrozenSet[str]]:
     if sections_filter is None:
         return None
+    if isinstance(sections_filter, (str, bytes)):
+        raise ValueError("sections_filter must be an iterable of section names, not a string or bytes")
     normalized = [str(s).strip().lower() for s in sections_filter if str(s).strip()]
     if not normalized:
         raise ValueError("sections_filter cannot be empty")
@@ -150,11 +152,13 @@ def _normalize_sections_filter(
 def _resolve_document_root(root: ET.Element, strict: bool) -> ET.Element:
     if root.tag.lower() == "clinicaldocument":
         return root
-    found_doc = root.find(".//ClinicalDocument") or root.find(".//clinicaldocument")
-    if found_doc is not None:
-        return found_doc
     if strict:
         raise ValueError(f"Root element '{root.tag}' is not 'ClinicalDocument'")
+    found_doc = root.find(".//ClinicalDocument")
+    if found_doc is None:
+        found_doc = root.find(".//clinicaldocument")
+    if found_doc is not None:
+        return found_doc
     logger.warning("Root element '%s' is not 'ClinicalDocument'. Attempting best-effort parse.", root.tag)
     return root
 

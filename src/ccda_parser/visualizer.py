@@ -43,7 +43,7 @@ from .utils.code_utils import (
     parse_finite_float,
 )
 from .utils.date_utils import is_valid_iso_date_or_ts as _is_iso_date_or_ts
-from .utils.xml_utils import CCDA_FILE_EXTENSIONS, has_template_id
+from .utils.xml_utils import CCDA_FILE_EXTENSIONS, decode_xml_bytes, has_template_id
 
 # Standard adult physiological reference intervals used when C-CDA Vital Signs omit <referenceRange>
 DEFAULT_VITAL_RANGES: Dict[str, Tuple[float, float]] = {
@@ -155,7 +155,14 @@ def _detect_gsettings_theme() -> Optional[str]:
     detected: Optional[str] = None
     for cmd in _GSETTINGS_THEME_CMDS:
         try:
-            res = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=1.5,
+            )
         except Exception:
             continue
         if res.returncode == 0:
@@ -187,7 +194,7 @@ def detect_host_system_theme() -> str:
         colorfgbg = os.environ.get("COLORFGBG", "").strip()
         if ";" in colorfgbg:
             bg_code = colorfgbg.rsplit(";", 1)[-1].strip()
-            if bg_code.isdigit():
+            if bg_code.isascii() and bg_code.isdigit():
                 bg_num = int(bg_code)
                 return "dark" if (bg_num == 8 or 0 <= bg_num <= 6) else "light"
 
@@ -266,7 +273,14 @@ def _format_observation_value(val_d: Any, missing_label: str) -> str:
 
 def _extract_date_point(eff_time: Any, default: str = "-") -> str:
     if isinstance(eff_time, dict):
-        return str(eff_time.get("low") or default)
+        for key in ("low", "center", "high"):
+            bound = eff_time.get(key)
+            if isinstance(bound, str) and bound.strip():
+                return bound
+        nf = eff_time.get("null_flavor")
+        if nf:
+            return str(nf)
+        return default
     return str(eff_time) if eff_time else default
 
 
@@ -397,8 +411,8 @@ def _build_terminology_heatmap(ctx: _DocumentContext) -> Tuple[List[Dict[str, An
             null_flavor_events.append("Vital sign observation missing LOINC code")
         else:
             record_code("Vital Signs", "loinc", vs.get("code"), vs.get("display_name") or "Vital Sign")
-        val_obj = vital.get("value") or {}
-        if val_obj.get("unit"):
+        val_obj = vital.get("value")
+        if isinstance(val_obj, dict) and val_obj.get("unit"):
             record_code("Vital Signs", "ucum", str(val_obj.get("unit")), "Vital Unit")
 
     for lab in ctx.labs:
@@ -630,7 +644,7 @@ def _build_quantitative_metrics(ctx: _DocumentContext) -> List[Dict[str, Any]]:
             state = "critical" if num_v > ref_high * 1.08 else "warning"
         elif ref_low is not None and num_v < ref_low:
             state = "critical" if num_v < ref_low * 0.92 else "warning"
-        elif ref_high is not None:
+        elif ref_high is not None or ref_low is not None:
             state = "passing"
         else:
             state = "nominal"
@@ -649,9 +663,10 @@ def _build_quantitative_metrics(ctx: _DocumentContext) -> List[Dict[str, Any]]:
             "unit": unit,
             "ref_low": ref_low,
             "ref_high": ref_high,
+            "ref_text": ref_obj.strip() if isinstance(ref_obj, str) and ref_obj.strip() else None,
             "state": state,
             "norm_pct": norm_pct,
-            "date": date_str or ctx.doc_date,
+            "date": _extract_date_point(date_str, default=ctx.doc_date),
         })
 
     for vital in ctx.vitals:
@@ -857,7 +872,7 @@ def _leaf_proc_or_imm(
         col,
         cx,
         cy,
-        f"{lbl} | {csys}: {ccode} | Date: {item.get('date') or doc_date}",
+        f"{lbl} | {csys}: {ccode} | Date: {_extract_date_point(item.get('date'), default=doc_date)}",
     ))
     edges.append({"source": hid, "target": nid, "color": col, "kind": "PERFORMED"})
 
@@ -1005,11 +1020,16 @@ def _build_clinical_tables(
 
     obs_rows = []
     for qm in quantitative_metrics:
-        ref_str = (
-            f"{qm['ref_low']} - {qm['ref_high']} {qm['unit']}".strip()
-            if qm["ref_low"] is not None and qm["ref_high"] is not None
-            else "-"
-        )
+        if qm["ref_low"] is not None and qm["ref_high"] is not None:
+            ref_str = f"{qm['ref_low']} - {qm['ref_high']} {qm['unit']}".strip()
+        elif qm["ref_high"] is not None:
+            ref_str = f"<= {qm['ref_high']} {qm['unit']}".strip()
+        elif qm["ref_low"] is not None:
+            ref_str = f">= {qm['ref_low']} {qm['unit']}".strip()
+        elif qm.get("ref_text"):
+            ref_str = str(qm["ref_text"])
+        else:
+            ref_str = "-"
         obs_rows.append({
             "domain": qm["domain"],
             "name": qm["full_label"],
@@ -1020,7 +1040,24 @@ def _build_clinical_tables(
             "state": qm["state"],
         })
 
-    # Also surface qualitative/boolean/missing-value labs so non-numeric and sample_4 anomalies are explicitly visible
+    # Also surface qualitative/boolean/non-numeric/missing-value vitals and labs so sample_4 anomalies stay visible
+    for vital in ctx.vitals:
+        val_d = vital.get("value")
+        raw_val = val_d.get("value") if isinstance(val_d, dict) else None
+        if not isinstance(raw_val, str) and parse_finite_float(raw_val) is not None:
+            continue
+        vs = vital.get("vital_sign") or {}
+        v_raw = _format_observation_value(val_d, "MISSING <value>")
+        obs_rows.append({
+            "domain": "Vital",
+            "name": vs.get("display_name") or "Vital Sign (Uncoded)",
+            "loinc": vs.get("code") or "-",
+            "value": str(v_raw),
+            "range": "-",
+            "date": _extract_date_point(vital.get("date"), default=ctx.doc_date),
+            "state": "warning" if (v_raw == "MISSING <value>" or str(v_raw).strip().lower() == "nan") else "nominal",
+        })
+
     for lab in ctx.labs:
         val_d = lab.get("value")
         raw_val = val_d.get("value") if isinstance(val_d, dict) else None
@@ -1034,7 +1071,7 @@ def _build_clinical_tables(
             "loinc": test.get("code") or "-",
             "value": str(v_raw),
             "range": "-",
-            "date": lab.get("date") or ctx.doc_date,
+            "date": _extract_date_point(lab.get("date"), default=ctx.doc_date),
             "state": "warning" if v_raw == "MISSING <value>" else "nominal",
         })
 
@@ -1046,7 +1083,7 @@ def _build_clinical_tables(
             "name": pc.get("display_name") or "Procedure",
             "code": f"{pc.get('code_system_name') or 'CPT'} {pc.get('code') or ''}".strip(),
             "detail": (proc_entry.get("target_site") or {}).get("display_name") or "Surgical / Diagnostic",
-            "date": proc_entry.get("date") or "-",
+            "date": _extract_date_point(proc_entry.get("date")),
             "state": "passing",
         })
     for imm in ctx.immunizations:
@@ -1056,7 +1093,7 @@ def _build_clinical_tables(
             "name": vx.get("display_name") or "Vaccine",
             "code": f"CVX {vx.get('code') or ''}".strip(),
             "detail": f"Lot: {imm.get('lot_number') or '-'}",
-            "date": imm.get("date") or imm.get("administration_date") or "-",
+            "date": _extract_date_point(imm.get("date") or imm.get("administration_date")),
             "state": "passing",
         })
     for enc in ctx.encounters:
@@ -1202,10 +1239,12 @@ def collect_workspace_documents(project_root: str) -> List[Dict[str, Any]]:
         if not fname.lower().endswith(CCDA_FILE_EXTENSIONS):
             continue
         fpath = os.path.join(samples_dir, fname)
+        if not os.path.isfile(fpath):
+            continue
         try:
             with open(fpath, "rb") as xf:
                 raw_bytes = xf.read()
-            raw_xml = raw_bytes.decode("utf-8", errors="replace")
+            raw_xml = decode_xml_bytes(raw_bytes)
             parsed = parse_ccda(raw_bytes, include_all_sections_list=False, strict=False)
             docs.append(build_document_record(parsed, raw_xml, fname, doc_key=fname))
         except Exception:
@@ -1435,8 +1474,10 @@ def _render_dashboard_html(
     .ctrl-select:focus,
     .ctrl-input:focus,
     .ctrl-btn:focus-visible,
-    .theme-btn:focus-visible {{
-      outline: none;
+    .theme-btn:focus-visible,
+    .tab-btn:focus-visible {{
+      outline: 2px solid var(--viz-teal);
+      outline-offset: -2px;
       border-color: var(--viz-teal);
     }}
 
@@ -2249,8 +2290,8 @@ def _render_dashboard_html(
         <div class="pane-header">
           <h2 class="pane-title">Quantitative Clinical Biomarker &amp; Vital Signs Plot</h2>
           <div class="pane-actions">
-            <button id="chart-mode-biomarkers" type="button" class="ctrl-btn active">Biomarker Thresholds</button>
-            <button id="chart-mode-cohort" type="button" class="ctrl-btn">Workspace Cohort</button>
+            <button id="chart-mode-biomarkers" type="button" class="ctrl-btn active" aria-pressed="true">Biomarker Thresholds</button>
+            <button id="chart-mode-cohort" type="button" class="ctrl-btn" aria-pressed="false">Workspace Cohort</button>
           </div>
         </div>
         <div class="legend-row">
@@ -2295,8 +2336,8 @@ def _render_dashboard_html(
         <div class="pane-header">
           <h2 class="pane-title">Interactive Relationship Node Map</h2>
           <div class="pane-actions">
-            <button id="graph-zoom-in" type="button" class="ctrl-btn" title="Zoom In">+</button>
-            <button id="graph-zoom-out" type="button" class="ctrl-btn" title="Zoom Out">-</button>
+            <button id="graph-zoom-in" type="button" class="ctrl-btn" title="Zoom In" aria-label="Zoom in">+</button>
+            <button id="graph-zoom-out" type="button" class="ctrl-btn" title="Zoom Out" aria-label="Zoom out">-</button>
             <button id="graph-reset-btn" type="button" class="ctrl-btn">Reset</button>
           </div>
         </div>
@@ -2316,7 +2357,7 @@ def _render_dashboard_html(
           <div class="pane-actions">
             <label for="molecule-selector" class="hidden">Select 3D Structure</label>
             <select id="molecule-selector" class="ctrl-select" style="max-width: 220px;" aria-label="Select 3D Molecular or Schema Structure"></select>
-            <button id="toggle-spin-btn" type="button" class="ctrl-btn active" title="Toggle continuous 3D rotation">Spin</button>
+            <button id="toggle-spin-btn" type="button" class="ctrl-btn active" title="Toggle continuous 3D rotation" aria-pressed="true">Spin</button>
             <button id="toggle-renderer-btn" type="button" class="ctrl-btn" title="Switch between Perspective and Orthographic 3D projection">Perspective 3D</button>
           </div>
         </div>
@@ -2345,11 +2386,11 @@ def _render_dashboard_html(
           <span id="clinical-ledger-count" class="status-token"></span>
         </div>
         <div class="tab-strip" role="tablist" aria-label="Clinical Record Domains">
-          <button type="button" class="tab-btn active" data-ledger-tab="medications">Medications</button>
-          <button type="button" class="tab-btn" data-ledger-tab="allergies">Allergies</button>
-          <button type="button" class="tab-btn" data-ledger-tab="problems">Problems &amp; ICD-10</button>
-          <button type="button" class="tab-btn" data-ledger-tab="observations">Vitals &amp; Labs</button>
-          <button type="button" class="tab-btn" data-ledger-tab="activities">Procedures &amp; Vaccines</button>
+          <button type="button" role="tab" aria-selected="true" class="tab-btn active" data-ledger-tab="medications">Medications</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-ledger-tab="allergies">Allergies</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-ledger-tab="problems">Problems &amp; ICD-10</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-ledger-tab="observations">Vitals &amp; Labs</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-ledger-tab="activities">Procedures &amp; Vaccines</button>
         </div>
         <div class="table-scroll">
           <table class="data-table">
@@ -2400,24 +2441,24 @@ def _render_dashboard_html(
         <div class="pane-header">
           <h2 class="pane-title">XML-to-JSON Mapping Inspector</h2>
           <div class="pane-actions">
-            <button id="slice-mode-live" type="button" class="ctrl-btn active" title="Show live JSON extracted from the selected workspace document">Live Document JSON</button>
-            <button id="slice-mode-spec" type="button" class="ctrl-btn" title="Show canonical reference mapping snippet">Reference Snippet</button>
+            <button id="slice-mode-live" type="button" class="ctrl-btn active" aria-pressed="true" title="Show live JSON extracted from the selected workspace document">Live Document JSON</button>
+            <button id="slice-mode-spec" type="button" class="ctrl-btn" aria-pressed="false" title="Show canonical reference mapping snippet">Reference Snippet</button>
           </div>
         </div>
 
         <!-- Section Navigation Tabs -->
         <div id="mapping-tabs" class="tab-strip" role="tablist" aria-label="C-CDA Mapping Domains">
-          <button type="button" class="tab-btn active" data-map-tab="header_demographics">Header &amp; Demographics</button>
-          <button type="button" class="tab-btn" data-map-tab="allergies">Allergies &amp; Reactions</button>
-          <button type="button" class="tab-btn" data-map-tab="medications">Medications</button>
-          <button type="button" class="tab-btn" data-map-tab="problems">Problems &amp; Conditions</button>
-          <button type="button" class="tab-btn" data-map-tab="vital_signs">Vital Signs</button>
-          <button type="button" class="tab-btn" data-map-tab="results">Diagnostic Results / Labs</button>
-          <button type="button" class="tab-btn" data-map-tab="immunizations">Immunizations</button>
-          <button type="button" class="tab-btn" data-map-tab="encounters_procedures">Encounters &amp; Procedures</button>
-          <button type="button" class="tab-btn" data-map-tab="social_history_plan">Social History &amp; Care Plan</button>
-          <button type="button" class="tab-btn" data-map-tab="full_files">Full Document (XML &amp; JSON)</button>
-          <button type="button" class="tab-btn" data-map-tab="vocabulary_matrix">Terminology Matrix</button>
+          <button type="button" role="tab" aria-selected="true" class="tab-btn active" data-map-tab="header_demographics">Header &amp; Demographics</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-map-tab="allergies">Allergies &amp; Reactions</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-map-tab="medications">Medications</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-map-tab="problems">Problems &amp; Conditions</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-map-tab="vital_signs">Vital Signs</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-map-tab="results">Diagnostic Results / Labs</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-map-tab="immunizations">Immunizations</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-map-tab="encounters_procedures">Encounters &amp; Procedures</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-map-tab="social_history_plan">Social History &amp; Care Plan</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-map-tab="full_files">Full Document (XML &amp; JSON)</button>
+          <button type="button" role="tab" aria-selected="false" class="tab-btn" data-map-tab="vocabulary_matrix">Terminology Matrix</button>
         </div>
 
         <!-- Domain Metadata Banner -->
@@ -2736,7 +2777,7 @@ def _render_dashboard_html(
       document.getElementById("kpi-section-count").textContent = doc.section_count + " Sections";
       document.getElementById("kpi-total-entries").textContent = totalEntries + " Entries";
       document.getElementById("kpi-entry-breakdown").textContent =
-        "Meds " + c.medications + " | Prob " + c.problems + " | Aller " + c.allergies + " | Obs " + ((c.vitals || 0) + (c.labs || 0));
+        "Meds " + (c.medications || 0) + " | Prob " + (c.problems || 0) + " | Aller " + (c.allergies || 0) + " | Obs " + ((c.vitals || 0) + (c.labs || 0));
 
       const totalSys = (doc.code_systems || []).length || 7;
       const activeSys = (doc.code_systems || []).filter(function (cs) {{ return (cs.codes || []).length > 0; }}).length;
@@ -2764,10 +2805,16 @@ def _render_dashboard_html(
       return PALETTE.teal;
     }}
 
+    const DEFAULT_QUANT_READOUT = "Hover a bar to inspect value, unit, reference interval, and LOINC code.";
+    const DEFAULT_HEATMAP_READOUT = "Hover a matrix cell to inspect resolved codes.";
+    const DEFAULT_NODE_MAP_READOUT = "Drag to pan, scroll to zoom, or select a node to inspect clinical details.";
+
     function renderQuantitativeChart() {{
       const svg = document.getElementById("quantitative-chart-svg");
       const doc = getActiveDoc();
       if (!svg || !doc) return;
+      const quantReadout = document.getElementById("quant-chart-readout");
+      if (quantReadout) quantReadout.textContent = DEFAULT_QUANT_READOUT;
       const tc = getThemeColors();
 
       const W = 720, H = 280;
@@ -2859,13 +2906,15 @@ def _render_dashboard_html(
       items.forEach(function (m, idx) {{
         const cy = padT + idx * rowH + rowH / 2;
         const barH = Math.min(15, rowH * 0.56);
-        const bw = Math.max(4, (Math.min(maxPct, m.norm_pct) / maxPct) * plotW);
+        const normPct = Math.max(0, safeNum(m.norm_pct, 0));
+        const bw = Math.max(4, (Math.min(maxPct, normPct) / maxPct) * plotW);
         const col = stateColor(m.state);
 
         // Reference interval band (if low & high bounds exist)
-        if (m.ref_low !== null && m.ref_high !== null && m.ref_high > 0) {{
-          const rx1 = padL + ((m.ref_low / m.ref_high) * 100 / maxPct) * plotW;
+        if (m.ref_low !== null && m.ref_high !== null && safeNum(m.ref_high, 0) > 0) {{
+          const rawRx1 = padL + ((safeNum(m.ref_low, 0) / safeNum(m.ref_high, 1)) * 100 / maxPct) * plotW;
           const rx2 = padL + (100 / maxPct) * plotW;
+          const rx1 = Math.max(padL, Math.min(rx2, rawRx1));
           parts.push(
             '<rect x="' + rx1.toFixed(1) + '" y="' + (cy - barH * 0.72).toFixed(1) +
             '" width="' + Math.max(2, rx2 - rx1).toFixed(1) + '" height="' + (barH * 1.44).toFixed(1) +
@@ -3012,6 +3061,7 @@ def _render_dashboard_html(
 
       svg.innerHTML = parts.join("");
       const readout = document.getElementById("heatmap-readout");
+      if (readout) readout.textContent = DEFAULT_HEATMAP_READOUT;
       svg.querySelectorAll(".hm-cell").forEach(function (g) {{
         g.addEventListener("mouseenter", function () {{
           if (readout) readout.textContent = g.getAttribute("data-tip") || "";
@@ -3096,8 +3146,9 @@ def _render_dashboard_html(
 
       document.getElementById("node-map-stats").textContent = nodes.length + " Nodes | " + edges.length + " Edges";
       const selNode = nodeMap[state.graph.selectedNodeId];
-      if (selNode) {{
-        document.getElementById("node-map-readout").textContent = selNode.detail;
+      const nodeReadout = document.getElementById("node-map-readout");
+      if (nodeReadout) {{
+        nodeReadout.textContent = selNode ? selNode.detail : DEFAULT_NODE_MAP_READOUT;
       }}
 
       svg.querySelectorAll(".graph-node").forEach(function (g) {{
@@ -3248,6 +3299,7 @@ def _render_dashboard_html(
       document.getElementById("toggle-spin-btn").addEventListener("click", function (ev) {{
         state.mol3d.autoSpin = !state.mol3d.autoSpin;
         ev.currentTarget.classList.toggle("active", state.mol3d.autoSpin);
+        ev.currentTarget.setAttribute("aria-pressed", state.mol3d.autoSpin ? "true" : "false");
         if (state.mol3d.autoSpin) schedule3DSpin();
       }});
 
@@ -3291,6 +3343,7 @@ def _render_dashboard_html(
       // Preserve current activeId if still relevant, else switch to first active compound for this patient
       if (!state.mol3d.activeId || ids.indexOf(state.mol3d.activeId) === -1) {{
         state.mol3d.activeId = ids[0];
+        state.mol3d.hoveredAtom = null;
       }}
 
       sel.innerHTML = ids.map(function (id) {{
@@ -3638,12 +3691,17 @@ def _render_dashboard_html(
           escapeHtml(doc.filename) + '</span></div>' +
           '<div class="mono">' + escapeHtml(doc.total_resolved_codes) + ' Total Resolved Concepts</div>';
 
+        let vocabHits = 0;
         const vBody = document.getElementById("vocab-matrix-body");
         vBody.innerHTML = (doc.code_systems || []).map(function (cs) {{
           const cnt = (cs.codes || []).length;
           const stClass = cnt > 0 ? "passing" : "";
           const codeListHtml = cnt > 0
-            ? cs.codes.map(function (c) {{ return '<span class="status-token" style="margin:2px 4px 2px 0;color:var(--text-primary)">' + highlightRawText(c, qRe) + "</span>"; }}).join("")
+            ? cs.codes.map(function (c) {{
+                const hl = highlightAndCount(c, qRe);
+                vocabHits += hl.count;
+                return '<span class="status-token" style="margin:2px 4px 2px 0;color:var(--text-primary)">' + hl.html + "</span>";
+              }}).join("")
             : '<span style="color:var(--text-secondary)">0 occurrences in active file</span>';
           return "<tr>" +
             '<td style="font-weight:600">' + escapeHtml(cs.name) + "</td>" +
@@ -3652,6 +3710,17 @@ def _render_dashboard_html(
             "<td>" + renderBadgeHtml(cnt + " Resolved", stClass) + "</td>" +
             '<td class="prose-cell">' + codeListHtml + "</td></tr>";
         }}).join("");
+
+        const vBadge = document.getElementById("search-hit-badge");
+        if (vBadge) {{
+          if (!q) {{
+            vBadge.classList.add("hidden");
+          }} else {{
+            vBadge.classList.remove("hidden");
+            vBadge.className = "search-badge " + (vocabHits > 0 ? "has-hits" : "no-hits");
+            vBadge.textContent = String(vocabHits);
+          }}
+        }}
         return;
       }}
 
@@ -3756,11 +3825,16 @@ def _render_dashboard_html(
     // Public incremental update hook for SSE or embedded webview host messaging
     window.applyLiveDashboardUpdate = function (payload) {{
       if (!payload || typeof payload !== "object") return;
+      if (!Array.isArray(BUNDLE.documents)) BUNDLE.documents = [];
       if (Array.isArray(payload.documents) && payload.documents.length > 0) {{
         BUNDLE.documents = payload.documents;
-        if (payload.active_doc_key) state.activeDocKey = payload.active_doc_key;
+        if (payload.active_doc_key) {{
+          state.activeDocKey = payload.active_doc_key;
+        }} else if (!BUNDLE.documents.some(function (d) {{ return d.key === state.activeDocKey; }})) {{
+          state.activeDocKey = BUNDLE.documents[0].key;
+        }}
       }} else if (payload.key && payload.patient_name) {{
-        const idx = (BUNDLE.documents || []).findIndex(function (d) {{ return d.key === payload.key; }});
+        const idx = BUNDLE.documents.findIndex(function (d) {{ return d.key === payload.key; }});
         if (idx >= 0) BUNDLE.documents[idx] = payload;
         else BUNDLE.documents.unshift(payload);
         state.activeDocKey = payload.key;
@@ -3797,6 +3871,52 @@ def _render_dashboard_html(
         }});
       }});
       return out;
+    }}
+
+    function collectPanelItemsClient(sections, keys, itemKey) {{
+      const out = [];
+      if (!sections || typeof sections !== "object") return out;
+      keys.forEach(function (k) {{
+        const sec = sections[k];
+        if (!sec) return;
+        const arr = Array.isArray(sec) ? sec : [sec];
+        arr.forEach(function (s) {{
+          if (!s || typeof s !== "object") return;
+          if (Array.isArray(s[itemKey]) && s[itemKey].length > 0) {{
+            s[itemKey].forEach(function (item) {{ out.push(item); }});
+          }} else if (Array.isArray(s.panels)) {{
+            s.panels.forEach(function (p) {{
+              if (p && Array.isArray(p[itemKey])) {{
+                p[itemKey].forEach(function (item) {{ out.push(item); }});
+              }}
+            }});
+          }}
+        }});
+      }});
+      return out;
+    }}
+
+    function extractDateStrClient(val, fallback) {{
+      const fb = fallback !== undefined ? fallback : "-";
+      if (!val) return fb;
+      if (typeof val === "string") return val;
+      if (typeof val === "object") {{
+        if (typeof val.low === "string" && val.low) return val.low;
+        if (typeof val.center === "string" && val.center) return val.center;
+        if (typeof val.high === "string" && val.high) return val.high;
+        if (val.null_flavor) return String(val.null_flavor);
+      }}
+      return fb;
+    }}
+
+    function getByLocalName(node, localName) {{
+      if (!node) return [];
+      const direct = typeof node.getElementsByTagName === "function" ? node.getElementsByTagName(localName) : [];
+      if (direct && direct.length > 0) return direct;
+      if (typeof node.getElementsByTagNameNS === "function") {{
+        return node.getElementsByTagNameNS("*", localName);
+      }}
+      return direct || [];
     }}
 
     function buildEmptyClientDocRecord(overrides) {{
@@ -3911,8 +4031,8 @@ def _render_dashboard_html(
         const allergies = collectSectionItemsClient(secs, ["allergies"], "entries");
         const meds = collectSectionItemsClient(secs, ["medications", "discharge_medications", "medications_administered"], "entries");
         const probs = collectSectionItemsClient(secs, ["problems", "discharge_diagnoses", "admission_diagnoses"], "entries");
-        const vitals = collectSectionItemsClient(secs, ["vital_signs"], "measurements");
-        const labs = collectSectionItemsClient(secs, ["results"], "results");
+        const vitals = collectPanelItemsClient(secs, ["vital_signs"], "measurements");
+        const labs = collectPanelItemsClient(secs, ["results"], "results");
         const procs = collectSectionItemsClient(secs, ["procedures"], "entries");
         const imms = collectSectionItemsClient(secs, ["immunizations"], "entries");
         const encs = collectSectionItemsClient(secs, ["encounters"], "entries");
@@ -3925,7 +4045,7 @@ def _render_dashboard_html(
             system: med.code_system_name || "-",
             dose: (m.dose && m.dose.formatted) || "-",
             route: (m.route && m.route.display_name) || "-",
-            schedule: (m.schedule && m.schedule.period && m.schedule.period.human_readable) || "-",
+            schedule: (m.schedule && m.schedule.period && m.schedule.period.human_readable) || (typeof m.schedule === "string" ? m.schedule : "-"),
             status: m.status || "unknown",
             state: med.code ? "passing" : "warning"
           }};
@@ -3942,7 +4062,7 @@ def _render_dashboard_html(
             system: sub.code_system_name || "-",
             reaction: rxNames.join(", ") || "-",
             severity: sevNames.join(", ") || "Unspecified",
-            onset: (a.effective_time && a.effective_time.low) || (typeof a.effective_time === "string" ? a.effective_time : "-"),
+            onset: extractDateStrClient(a.effective_time, "-"),
             status: a.status || "active",
             state: "nominal"
           }};
@@ -3954,7 +4074,7 @@ def _render_dashboard_html(
             condition: pr.display_name || "Condition",
             snomed: pr.code || "-",
             crosswalk: trs.map(function (t) {{ return t.code; }}).filter(Boolean).join(", ") || "-",
-            onset: (p.effective_time && p.effective_time.low) || (typeof p.effective_time === "string" ? p.effective_time : "-"),
+            onset: extractDateStrClient(p.effective_time || p.date, "-"),
             status: p.status || "active",
             state: "passing"
           }};
@@ -3968,7 +4088,7 @@ def _render_dashboard_html(
             loinc: vs.code || "-",
             value: val.formatted || (val.value !== undefined && val.value !== null ? String(val.value) : "-"),
             range: "-",
-            date: v.date || "-",
+            date: extractDateStrClient(v.date, "-"),
             state: "nominal"
           }};
         }}).concat(labs.map(function (l) {{
@@ -3980,7 +4100,41 @@ def _render_dashboard_html(
             loinc: t.code || "-",
             value: val.formatted || val.display_name || (val.value !== undefined && val.value !== null ? String(val.value) : "MISSING <value>"),
             range: "-",
-            date: l.date || "-",
+            date: extractDateStrClient(l.date, "-"),
+            state: "nominal"
+          }};
+        }}));
+        const activityRows = procs.map(function (p) {{
+          const pc = (p && p.procedure) || {{}};
+          return {{
+            kind: "Procedure",
+            name: pc.display_name || "Procedure",
+            code: ((pc.code_system_name || "CPT") + " " + (pc.code || "")).trim(),
+            detail: (p.target_site && p.target_site.display_name) || "Surgical / Diagnostic",
+            date: extractDateStrClient(p.date, "-"),
+            state: "passing"
+          }};
+        }}).concat(imms.map(function (im) {{
+          const vx = (im && (im.vaccine || im.medication)) || {{}};
+          return {{
+            kind: "Immunization",
+            name: vx.display_name || "Vaccine",
+            code: ("CVX " + (vx.code || "")).trim(),
+            detail: "Lot: " + (im.lot_number || "-"),
+            date: extractDateStrClient(im.date || im.administration_date, "-"),
+            state: "passing"
+          }};
+        }})).concat(encs.map(function (en) {{
+          const ec = (en && (en.encounter_type || en.encounter)) || {{}};
+          const locs = Array.isArray(en.locations) ? en.locations : [];
+          const perfs = Array.isArray(en.performers) ? en.performers : [];
+          const detail = (locs[0] && locs[0].name) || (perfs[0] && perfs[0].name) || "Clinical Visit";
+          return {{
+            kind: "Encounter",
+            name: ec.display_name || "Clinical Visit",
+            code: ((ec.code_system_name || "CPT") + " " + (ec.code || "")).trim(),
+            detail: detail,
+            date: extractDateStrClient(en.effective_time || en.date, "-"),
             state: "nominal"
           }};
         }}));
@@ -4020,7 +4174,7 @@ def _render_dashboard_html(
             allergies: allergyRows,
             problems: probRows,
             observations: obsRows,
-            activities: []
+            activities: activityRows
           }},
           raw_xml: "<!-- Loaded directly from JSON payload: " + filename + " -->",
           parsed_data: parsed
@@ -4037,16 +4191,16 @@ def _render_dashboard_html(
         throw new Error("Malformed XML document: unable to parse.");
       }}
 
-      const titleEl = dom.getElementsByTagName("title")[0];
-      const patRoleEl = dom.getElementsByTagName("patientRole")[0];
-      const patEl = patRoleEl ? patRoleEl.getElementsByTagName("patient")[0] : dom.getElementsByTagName("patient")[0];
+      const titleEl = getByLocalName(dom, "title")[0];
+      const patRoleEl = getByLocalName(dom, "patientRole")[0];
+      const patEl = patRoleEl ? getByLocalName(patRoleEl, "patient")[0] : getByLocalName(dom, "patient")[0];
       let pName = "";
       if (patEl) {{
-        const nameEl = patEl.getElementsByTagName("name")[0];
+        const nameEl = getByLocalName(patEl, "name")[0];
         if (nameEl) {{
           const parts = [];
           ["prefix", "given", "family", "suffix"].forEach(function (tag) {{
-            const els = nameEl.getElementsByTagName(tag);
+            const els = getByLocalName(nameEl, tag);
             for (let i = 0; i < els.length; i++) {{
               const txt = els[i].textContent.trim();
               if (txt) parts.push(txt);
@@ -4057,16 +4211,16 @@ def _render_dashboard_html(
       }}
       if (!pName) pName = "Loaded XML Subject";
 
-      const birthEl = patEl ? patEl.getElementsByTagName("birthTime")[0] : null;
-      const genderEl = patEl ? patEl.getElementsByTagName("administrativeGenderCode")[0] : null;
-      const roleIdEl = patRoleEl ? patRoleEl.getElementsByTagName("id")[0] : null;
+      const birthEl = patEl ? getByLocalName(patEl, "birthTime")[0] : null;
+      const genderEl = patEl ? getByLocalName(patEl, "administrativeGenderCode")[0] : null;
+      const roleIdEl = patRoleEl ? getByLocalName(patRoleEl, "id")[0] : null;
       const rootEl = dom.documentElement;
-      const codeEl = dom.getElementsByTagName("code")[0];
-      const effEl = dom.getElementsByTagName("effectiveTime")[0];
+      const codeEl = getByLocalName(dom, "code")[0];
+      const effEl = getByLocalName(dom, "effectiveTime")[0];
       const docCode = (codeEl && codeEl.getAttribute("code")) || "C-CDA";
       const docTitle = (titleEl && titleEl.textContent.trim()) || filename;
       const docDate = (effEl && effEl.getAttribute("value")) || "Unspecified";
-      const secs = dom.getElementsByTagName("section");
+      const secs = getByLocalName(dom, "section");
       const rootOk = !!(rootEl && rootEl.localName && rootEl.localName.toLowerCase() === "clinicaldocument");
 
       const freshDoc = buildEmptyClientDocRecord({{
@@ -4178,15 +4332,23 @@ def _render_dashboard_html(
 
       document.getElementById("chart-mode-biomarkers").addEventListener("click", function () {{
         state.chartMode = "biomarkers";
-        document.getElementById("chart-mode-biomarkers").classList.add("active");
-        document.getElementById("chart-mode-cohort").classList.remove("active");
+        const bioBtn = document.getElementById("chart-mode-biomarkers");
+        const cohBtn = document.getElementById("chart-mode-cohort");
+        bioBtn.classList.add("active");
+        bioBtn.setAttribute("aria-pressed", "true");
+        cohBtn.classList.remove("active");
+        cohBtn.setAttribute("aria-pressed", "false");
         renderQuantitativeChart();
       }});
 
       document.getElementById("chart-mode-cohort").addEventListener("click", function () {{
         state.chartMode = "cohort";
-        document.getElementById("chart-mode-cohort").classList.add("active");
-        document.getElementById("chart-mode-biomarkers").classList.remove("active");
+        const bioBtn = document.getElementById("chart-mode-biomarkers");
+        const cohBtn = document.getElementById("chart-mode-cohort");
+        cohBtn.classList.add("active");
+        cohBtn.setAttribute("aria-pressed", "true");
+        bioBtn.classList.remove("active");
+        bioBtn.setAttribute("aria-pressed", "false");
         renderQuantitativeChart();
       }});
 
@@ -4194,7 +4356,9 @@ def _render_dashboard_html(
         btn.addEventListener("click", function () {{
           state.ledgerTab = btn.getAttribute("data-ledger-tab") || "medications";
           document.querySelectorAll("[data-ledger-tab]").forEach(function (b) {{
-            b.classList.toggle("active", b === btn);
+            const isActive = b === btn;
+            b.classList.toggle("active", isActive);
+            b.setAttribute("aria-selected", isActive ? "true" : "false");
           }});
           renderClinicalLedger();
         }});
@@ -4204,7 +4368,9 @@ def _render_dashboard_html(
         btn.addEventListener("click", function () {{
           state.mapTab = btn.getAttribute("data-map-tab") || "header_demographics";
           document.querySelectorAll("[data-map-tab]").forEach(function (b) {{
-            b.classList.toggle("active", b === btn);
+            const isActive = b === btn;
+            b.classList.toggle("active", isActive);
+            b.setAttribute("aria-selected", isActive ? "true" : "false");
           }});
           renderMappingInspector();
         }});
@@ -4212,15 +4378,23 @@ def _render_dashboard_html(
 
       document.getElementById("slice-mode-live").addEventListener("click", function () {{
         state.useLiveJsonSlice = true;
-        document.getElementById("slice-mode-live").classList.add("active");
-        document.getElementById("slice-mode-spec").classList.remove("active");
+        const liveBtn = document.getElementById("slice-mode-live");
+        const specBtn = document.getElementById("slice-mode-spec");
+        liveBtn.classList.add("active");
+        liveBtn.setAttribute("aria-pressed", "true");
+        specBtn.classList.remove("active");
+        specBtn.setAttribute("aria-pressed", "false");
         renderMappingInspector();
       }});
 
       document.getElementById("slice-mode-spec").addEventListener("click", function () {{
         state.useLiveJsonSlice = false;
-        document.getElementById("slice-mode-spec").classList.add("active");
-        document.getElementById("slice-mode-live").classList.remove("active");
+        const liveBtn = document.getElementById("slice-mode-live");
+        const specBtn = document.getElementById("slice-mode-spec");
+        specBtn.classList.add("active");
+        specBtn.setAttribute("aria-pressed", "true");
+        liveBtn.classList.remove("active");
+        liveBtn.setAttribute("aria-pressed", "false");
         renderMappingInspector();
       }});
 
@@ -4238,7 +4412,9 @@ def _render_dashboard_html(
             if (hitSec && state.mapTab !== "vocabulary_matrix") {{
               state.mapTab = hitSec.id;
               document.querySelectorAll("[data-map-tab]").forEach(function (b) {{
-                b.classList.toggle("active", b.getAttribute("data-map-tab") === state.mapTab);
+                const isActive = b.getAttribute("data-map-tab") === state.mapTab;
+                b.classList.toggle("active", isActive);
+                b.setAttribute("aria-selected", isActive ? "true" : "false");
               }});
             }}
           }}
@@ -4249,16 +4425,24 @@ def _render_dashboard_html(
       function bindCopy(btnId, preSelector) {{
         const btn = document.getElementById(btnId);
         if (!btn) return;
+        const origLabel = btn.textContent;
+        let resetTimer = null;
+        function flashLabel(msg) {{
+          btn.textContent = msg;
+          clearTimeout(resetTimer);
+          resetTimer = setTimeout(function () {{ btn.textContent = origLabel; }}, 1300);
+        }}
         btn.addEventListener("click", function () {{
           const el = document.querySelector(preSelector);
-          if (!el || !navigator.clipboard || typeof navigator.clipboard.writeText !== "function") return;
-          const orig = btn.textContent;
+          if (!el) return;
+          if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {{
+            flashLabel("Copy unavailable");
+            return;
+          }}
           navigator.clipboard.writeText(el.textContent || "").then(function () {{
-            btn.textContent = "Copied";
-            setTimeout(function () {{ btn.textContent = orig; }}, 1300);
+            flashLabel("Copied");
           }}).catch(function () {{
-            btn.textContent = "Copy failed";
-            setTimeout(function () {{ btn.textContent = orig; }}, 1300);
+            flashLabel("Copy failed");
           }});
         }});
       }}

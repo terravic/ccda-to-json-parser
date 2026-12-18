@@ -17,20 +17,27 @@ def _collapse_whitespace(text: str) -> str:
 
 def _extract_table_rows(table_el: ET.Element) -> Tuple[List[str], List[List[str]]]:
     """Extract raw header cell texts and non-empty body rows from an HTML/CDA <table>."""
-    thead = next((child for child in table_el if child.tag.lower() == "thead"), None)
+    thead = next(
+        (child for child in table_el if isinstance(child.tag, str) and child.tag.lower() == "thead"),
+        None,
+    )
     headers: List[str] = []
     header_tr_ids = set()
 
     if thead is not None:
         for tr in thead.iter("tr"):
             header_tr_ids.add(id(tr))
-            headers.extend(get_text(cell) for cell in tr if cell.tag.lower() in _CELL_TAGS)
+            headers.extend(
+                get_text(cell) for cell in tr if isinstance(cell.tag, str) and cell.tag.lower() in _CELL_TAGS
+            )
 
     rows: List[List[str]] = []
     for tr in table_el.iter("tr"):
         if id(tr) in header_tr_ids:
             continue
-        cells = [get_text(cell) for cell in tr if cell.tag.lower() in _CELL_TAGS]
+        cells = [
+            get_text(cell) for cell in tr if isinstance(cell.tag, str) and cell.tag.lower() in _CELL_TAGS
+        ]
         if cells and any(cells):
             rows.append(cells)
 
@@ -94,7 +101,7 @@ def _extract_narrative_with_cache(
     if text_el is None:
         return ""
 
-    if not any(child.tag.lower() in _BLOCK_TAGS for child in text_el):
+    if not any(isinstance(child.tag, str) and child.tag.lower() in _BLOCK_TAGS for child in text_el):
         return _collapse_whitespace(get_text(text_el))
 
     lines: List[str] = []
@@ -102,6 +109,10 @@ def _extract_narrative_with_cache(
         lines.append(_collapse_whitespace(text_el.text))
 
     for child in text_el:
+        if not isinstance(child.tag, str):
+            if child.tail and child.tail.strip():
+                lines.append(_collapse_whitespace(child.tail))
+            continue
         tag = child.tag.lower()
         if tag in ("paragraph", "p"):
             p_text = get_text(child)

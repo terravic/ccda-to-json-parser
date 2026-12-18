@@ -15,6 +15,7 @@ from ..utils.xml_utils import (
     find_descendant,
     get_attr,
     get_ids,
+    get_null_flavor,
     get_template_ids,
     get_text,
 )
@@ -47,20 +48,65 @@ def parse_section_base(
 
 
 def parse_quantity(elem: Optional[ET.Element]) -> Optional[Dict[str, Any]]:
-    """Parse an HL7 PQ element such as <doseQuantity> or <rateQuantity>."""
+    """Parse an HL7 PQ or IVL_PQ element such as <doseQuantity> or <rateQuantity>."""
     if elem is None:
         return None
     val = get_attr(elem, "value")
     unit = get_attr(elem, "unit")
+    null_flavor = get_null_flavor(elem)
+
+    if val is None:
+        low_el = find_child(elem, "low")
+        high_el = find_child(elem, "high")
+        if low_el is not None or high_el is not None:
+            low_val = get_attr(low_el, "value")
+            high_val = get_attr(high_el, "value")
+            low_unit = get_attr(low_el, "unit")
+            high_unit = get_attr(high_el, "unit")
+            low_parsed = parse_finite_float(low_val)
+            high_parsed = parse_finite_float(high_val)
+            bound_unit = low_unit or high_unit or unit
+            low_obj = (
+                {"value": low_parsed if low_parsed is not None else low_val, "unit": low_unit}
+                if low_val is not None
+                else None
+            )
+            high_obj = (
+                {"value": high_parsed if high_parsed is not None else high_val, "unit": high_unit}
+                if high_val is not None
+                else None
+            )
+            if low_val is not None and high_val is not None:
+                formatted_ivl = f"{low_val} - {high_val} {bound_unit}".strip() if bound_unit else f"{low_val} - {high_val}"
+            elif low_val is not None:
+                formatted_ivl = f">= {low_val} {bound_unit}".strip() if bound_unit else f">= {low_val}"
+            elif high_val is not None:
+                formatted_ivl = f"<= {high_val} {bound_unit}".strip() if bound_unit else f"<= {high_val}"
+            else:
+                formatted_ivl = None
+            ivl_res: Dict[str, Any] = {
+                "type": "IVL_PQ",
+                "low": low_obj,
+                "high": high_obj,
+                "unit": bound_unit,
+                "formatted": formatted_ivl,
+            }
+            if null_flavor:
+                ivl_res["null_flavor"] = null_flavor
+            return ivl_res
+
     parsed_val = parse_finite_float(val)
     formatted = None
     if val:
         formatted = f"{val} {unit}".strip() if unit else val
-    return {
+    res: Dict[str, Any] = {
         "value": parsed_val if parsed_val is not None else val,
         "unit": unit,
         "formatted": formatted,
     }
+    if null_flavor:
+        res["null_flavor"] = null_flavor
+    return res
 
 
 def extract_consumable(
@@ -212,7 +258,7 @@ def parse_panel_section(
                 flat_items.append(parse_panel_observation(obs, concept_key, None, ref_map))
             continue
 
-        org_code = parse_code(find_child(organizer_el, "code"))
+        org_code = parse_code(find_child(organizer_el, "code"), ref_map=ref_map)
         org_time = parse_effective_time(find_child(organizer_el, "effectiveTime"))
         panel_items: List[Dict[str, Any]] = []
         for comp in find_children(organizer_el, "component"):
@@ -224,7 +270,7 @@ def parse_panel_section(
             flat_items.append(item)
 
         panels.append({
-            "panel_name": org_code.get("display_name") if org_code else default_panel_name,
+            "panel_name": (org_code.get("display_name") if org_code else None) or default_panel_name,
             "panel_code": org_code,
             "date": org_time,
             "status": get_attr(find_child(organizer_el, "statusCode"), "code"),

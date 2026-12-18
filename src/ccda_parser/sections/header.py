@@ -268,7 +268,7 @@ def parse_header(root: ET.Element) -> Dict[str, Any]:
     return {
         "document_id": doc_id[0] if doc_id else None,
         "document_type": doc_code,
-        "title": title or (doc_code.get("display_name") if doc_code else "Clinical Document"),
+        "title": title or (doc_code.get("display_name") if doc_code else None) or "Clinical Document",
         "effective_time": effective_time,
         "confidentiality": confidentiality,
         "language": language,

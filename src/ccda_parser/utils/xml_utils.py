@@ -46,6 +46,15 @@ def _strip_utf8_bom(raw_bytes: bytes) -> bytes:
     return raw_bytes
 
 
+def decode_xml_bytes(raw_bytes: bytes) -> str:
+    """Decode raw XML bytes honoring UTF-16 and UTF-8 BOMs without garbling display text."""
+    if raw_bytes.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw_bytes.decode("utf-16", errors="replace")
+    if raw_bytes.startswith(codecs.BOM_UTF8):
+        return raw_bytes.decode("utf-8-sig", errors="replace")
+    return raw_bytes.decode("utf-8", errors="replace")
+
+
 def _read_xml_file(path: Union[str, os.PathLike]) -> bytes:
     with open(os.fspath(path), "rb") as f:
         return _strip_utf8_bom(f.read())
@@ -85,6 +94,8 @@ def strip_namespaces(elem: ET.Element) -> ET.Element:
     tag_cache: Dict[str, str] = {}
     for el in elem.iter():
         tag = el.tag
+        if not isinstance(tag, str):
+            continue
         if "}" in tag:
             clean_tag = tag_cache.get(tag)
             if clean_tag is None:

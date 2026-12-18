@@ -183,6 +183,86 @@ class TestXmlIngestionAndStrictMode(unittest.TestCase):
     def test_strict_mode_rejects_non_clinical_document_root(self):
         with self.assertRaises(ValueError):
             parse_ccda("<note>hello</note>", strict=True)
+        # Strict mode must also reject wrapped ClinicalDocument (parity with validate_ccda.py)
+        with self.assertRaises(ValueError):
+            parse_ccda("<envelope><ClinicalDocument/></envelope>", strict=True)
+        # Non-strict mode must unwrap even an empty <ClinicalDocument/> (ET empty-element truthiness trap)
+        unwrapped = parse_ccda("<envelope><ClinicalDocument/></envelope>", strict=False)
+        self.assertEqual(unwrapped["document_meta"]["title"], "Clinical Document")
+
+    def test_et_element_with_comments_and_pis_no_crash(self):
+        root = ET.Element("{urn:hl7-org:v3}ClinicalDocument")
+        root.append(ET.Comment("header comment"))
+        root.append(ET.ProcessingInstruction("pi", "data"))
+        title = ET.SubElement(root, "{urn:hl7-org:v3}title")
+        title.text = "Commented Doc"
+        body = ET.SubElement(ET.SubElement(root, "{urn:hl7-org:v3}component"), "{urn:hl7-org:v3}structuredBody")
+        sec = ET.SubElement(ET.SubElement(body, "{urn:hl7-org:v3}component"), "{urn:hl7-org:v3}section")
+        stitle = ET.SubElement(sec, "{urn:hl7-org:v3}title")
+        stitle.text = "Custom Notes"
+        text_el = ET.SubElement(sec, "{urn:hl7-org:v3}text")
+        text_el.append(ET.Comment("narrative comment"))
+        p = ET.SubElement(text_el, "{urn:hl7-org:v3}paragraph")
+        p.text = "Visible text"
+        tbl = ET.SubElement(text_el, "{urn:hl7-org:v3}table")
+        tbl.append(ET.Comment("table comment"))
+        tr = ET.SubElement(ET.SubElement(tbl, "{urn:hl7-org:v3}tbody"), "{urn:hl7-org:v3}tr")
+        tr.append(ET.Comment("cell comment"))
+        td = ET.SubElement(tr, "{urn:hl7-org:v3}td")
+        td.text = "Cell"
+        entry = ET.SubElement(sec, "{urn:hl7-org:v3}entry")
+        entry.append(ET.Comment("entry comment"))
+        act = ET.SubElement(entry, "{urn:hl7-org:v3}act")
+        rel = ET.SubElement(act, "{urn:hl7-org:v3}entryRelationship", {"typeCode": "COMP"})
+        rel.append(ET.Comment("rel comment"))
+
+        data = parse_ccda(root)
+        self.assertEqual(data["document_meta"]["title"], "Commented Doc")
+        sec_out = data["sections"]["custom_notes"]
+        self.assertIn("Visible text", sec_out["narrative"])
+        self.assertEqual(len(sec_out["entries"]), 1)
+        self.assertEqual(sec_out["entries"][0]["statement_type"], "act")
+
+    def test_sections_filter_rejects_bare_string_fail_closed(self):
+        with self.assertRaises(ValueError) as ctx:
+            parse_ccda("<ClinicalDocument/>", sections_filter="allergies")
+        self.assertIn("not a string", str(ctx.exception))
+
+    def test_header_and_panel_fallback_names_and_ivl_pq_dose(self):
+        xml = """<ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <code code="34133-9"/>
+          <component><structuredBody>
+            <component><section>
+              <code code="10160-0"/>
+              <title>Medications</title>
+              <entry><substanceAdministration>
+                <doseQuantity><low value="1" unit="tablet"/><high value="2" unit="tablet"/></doseQuantity>
+                <rateQuantity nullFlavor="UNK"/>
+                <consumable><manufacturedProduct><manufacturedMaterial>
+                  <code code="860975" displayName="Metformin"/>
+                </manufacturedMaterial></manufacturedProduct></consumable>
+              </substanceAdministration></entry>
+            </section></component>
+            <component><section>
+              <code code="30954-2"/>
+              <title>Results</title>
+              <entry><organizer>
+                <code code="24323-8"/>
+                <component><observation>
+                  <code code="2345-7" displayName="Glucose"/>
+                  <value xsi:type="PQ" value="95" unit="mg/dL"/>
+                </observation></component>
+              </organizer></entry>
+            </section></component>
+          </structuredBody></component>
+        </ClinicalDocument>"""
+        data = parse_ccda(xml)
+        self.assertEqual(data["document_meta"]["title"], "Clinical Document")
+        self.assertEqual(data["sections"]["results"]["panels"][0]["panel_name"], "Laboratory Panel")
+        med = data["sections"]["medications"]["entries"][0]
+        self.assertEqual(med["dose"]["type"], "IVL_PQ")
+        self.assertEqual(med["dose"]["formatted"], "1 - 2 tablet")
+        self.assertEqual(med["rate"]["null_flavor"], "UNK")
 
 
 class TestDateUtilsBoundaries(unittest.TestCase):
@@ -643,7 +723,7 @@ class TestDuplicateSectionsAndVisualizer(unittest.TestCase):
 
     def test_detect_host_system_theme_env_isolation(self):
         viz._GSETTINGS_THEME_CACHE.clear()
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, tempfile.TemporaryDirectory() as empty_home:
             with open(os.path.join(td, "kdeglobals"), "w", encoding="utf-8") as kf:
                 kf.write("[General]\nColorScheme=BreezeDark\n")
 
@@ -651,15 +731,98 @@ class TestDuplicateSectionsAndVisualizer(unittest.TestCase):
                 ({"GTK_THEME": "Adwaita:light"}, "light"),
                 ({"COLORFGBG": "0;15"}, "light"),
                 ({"COLORFGBG": "15;0"}, "dark"),
+                # Non-ASCII digit in COLORFGBG must not crash and must fall through to KDE config
+                ({"COLORFGBG": "0;²", "XDG_CONFIG_HOME": td}, "dark"),
                 ({"XDG_CONFIG_HOME": td}, "dark"),
-                # Headless Linux (no DISPLAY/WAYLAND_DISPLAY/DBUS) must not spawn gsettings
-                ({}, "light"),
+                # Headless Linux (no DISPLAY/WAYLAND_DISPLAY/DBUS, isolated HOME) must not spawn gsettings
+                ({"HOME": empty_home}, "light"),
             )
             for env_vars, expected in cases:
-                with self.subTest(env=env_vars), mock.patch.dict(os.environ, env_vars, clear=True), mock.patch.object(
+                with self.subTest(env=env_vars), mock.patch.object(
+                    viz.sys, "platform", "linux"
+                ), mock.patch.dict(os.environ, env_vars, clear=True), mock.patch.object(
                     viz.subprocess, "run", side_effect=AssertionError("gsettings must not be called")
                 ):
                     self.assertEqual(viz.detect_host_system_theme(), expected)
+
+    def test_visualizer_interval_dates_and_non_numeric_vitals_and_one_sided_refs(self):
+        xml = """<ClinicalDocument xmlns="urn:hl7-org:v3" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+          <title>Edge Dates</title>
+          <effectiveTime value="20230514"/>
+          <component><structuredBody>
+            <component><section>
+              <code code="8716-3"/>
+              <title>Vital Signs</title>
+              <entry><observation>
+                <code code="8867-4" displayName="Heart Rate"/>
+                <effectiveTime><low value="20230514"/><high nullFlavor="UNK"/></effectiveTime>
+                <value xsi:type="PQ" value="NaN"/>
+              </observation></entry>
+            </section></component>
+            <component><section>
+              <code code="30954-2"/>
+              <title>Results</title>
+              <entry><observation>
+                <code code="2093-3" displayName="Cholesterol"/>
+                <effectiveTime><low nullFlavor="UNK"/><high value="20230514"/></effectiveTime>
+                <value xsi:type="PQ" value="180" unit="mg/dL"/>
+                <referenceRange><observationRange>
+                  <value xsi:type="IVL_PQ"><high value="200" unit="mg/dL"/></value>
+                </observationRange></referenceRange>
+              </observation></entry>
+            </section></component>
+            <component><section>
+              <code code="47519-4"/>
+              <title>Procedures</title>
+              <entry><procedure>
+                <code code="44970" displayName="Appendectomy"/>
+                <effectiveTime><low value="20230510"/><high value="20230511"/></effectiveTime>
+              </procedure></entry>
+            </section></component>
+            <component><section>
+              <code code="11369-6"/>
+              <title>Immunizations</title>
+              <entry><substanceAdministration>
+                <effectiveTime nullFlavor="UNK"/>
+                <consumable><manufacturedProduct><manufacturedMaterial>
+                  <code code="140" displayName="Influenza"/>
+                </manufacturedMaterial></manufacturedProduct></consumable>
+              </substanceAdministration></entry>
+            </section></component>
+          </structuredBody></component>
+        </ClinicalDocument>"""
+        data = parse_ccda(xml)
+        rec = viz.build_document_record(data, xml, "edge.xml")
+
+        # All table dates & graph node details must be clean strings, never dicts or Python dict reprs
+        for tab_rows in rec["clinical_tables"].values():
+            for row in tab_rows:
+                for val in row.values():
+                    self.assertNotIsInstance(val, dict)
+                    self.assertNotIn("{'", str(val))
+        for node in rec["relationship_graph"]["nodes"]:
+            self.assertNotIn("{'", node["detail"])
+
+        obs_by_name = {r["name"]: r for r in rec["clinical_tables"]["observations"]}
+        self.assertIn("Heart Rate", obs_by_name)
+        self.assertEqual(obs_by_name["Heart Rate"]["value"], "NaN")
+        self.assertEqual(obs_by_name["Heart Rate"]["date"], "2023-05-14")
+        self.assertEqual(obs_by_name["Cholesterol"]["range"], "<= 200.0 mg/dL")
+        self.assertEqual(obs_by_name["Cholesterol"]["date"], "2023-05-14")
+        act_by_name = {r["name"]: r for r in rec["clinical_tables"]["activities"]}
+        self.assertEqual(act_by_name["Appendectomy"]["date"], "2023-05-10")
+        self.assertEqual(act_by_name["Influenza"]["date"], "UNK")
+
+        # Also verify CSV export produces clean formatted reference range and dates (no dict reprs)
+        with tempfile.TemporaryDirectory() as td:
+            cli.export_to_csv(data, td)
+            with open(os.path.join(td, "lab_results.csv"), "r", encoding="utf-8") as f:
+                lab_rows = list(csv.DictReader(f))
+            self.assertEqual(lab_rows[0]["Reference Range"], "<= 200.0 mg/dL")
+            self.assertEqual(lab_rows[0]["Date"], "2023-05-14")
+            with open(os.path.join(td, "vital_signs.csv"), "r", encoding="utf-8") as f:
+                vital_rows = list(csv.DictReader(f))
+            self.assertEqual(vital_rows[0]["Date"], "2023-05-14")
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js required for browser JS regression checks")
@@ -803,10 +966,10 @@ const sandbox = {
 };
 sandbox.window.document = sandbox.document;
 vm.createContext(sandbox);
-// Expose internal parseUploadedFile & highlightRawText only via test hooks
+// Expose internal helpers only via test hooks
 const instrumented = engineCode.replace(
   'document.addEventListener("DOMContentLoaded"',
-  'window.__TEST__ = { parseUploadedFile, highlightRawText, getActiveDoc, isAllowedSseEndpoint }; document.addEventListener("DOMContentLoaded"'
+  'window.__TEST__ = { parseUploadedFile, highlightRawText, getActiveDoc, isAllowedSseEndpoint, state, renderMappingInspector }; document.addEventListener("DOMContentLoaded"'
 );
 vm.runInContext(instrumented, sandbox);
 (docListeners["DOMContentLoaded"] || []).forEach(fn => fn());
@@ -934,6 +1097,39 @@ sandbox.window.location = { protocol: "https:", href: "https://app.example/dashb
 assert.strictEqual(isAllowedSse("/events", true), true);
 assert.strictEqual(isAllowedSse("https://app.example/custom-events", true), true);
 assert.strictEqual(isAllowedSse("https://evil.attacker/events", true), false);
+
+// 8. Uploaded JSON with procedures/encounters & interval dates populates activities without [object Object]
+sandbox.window.__TEST__.parseUploadedFile("patient_d.json", JSON.stringify({
+  document_meta: { title: "Patient D" },
+  patient: { name: { full_name: "Patient D" } },
+  sections: {
+    procedures: { entries: [{ procedure: { display_name: "Appendectomy", code: "44970" }, date: { low: "2023-09-10" } }] },
+    vital_signs: { panels: [{ measurements: [{ vital_sign: { display_name: "HR", code: "8867-4" }, value: { value: 72, unit: "/min", formatted: "72 /min" }, date: { low: "2023-09-10" } }] }] }
+  }
+}));
+const docD = sandbox.window.__TEST__.getActiveDoc();
+assert.strictEqual(docD.clinical_tables.activities.length, 1);
+assert.strictEqual(docD.clinical_tables.activities[0].date, "2023-09-10");
+assert.strictEqual(docD.clinical_tables.observations.length, 1);
+assert.strictEqual(docD.clinical_tables.observations[0].date, "2023-09-10");
+
+// 9. applyLiveDashboardUpdate reconciles activeDocKey when current doc is removed & resets chart readouts
+getEl("quant-chart-readout").textContent = "Stale Patient A Value";
+getEl("heatmap-readout").textContent = "Stale Heatmap Cell";
+sandbox.window.applyLiveDashboardUpdate({ documents: [initialDoc] });
+assert.strictEqual(sandbox.window.__TEST__.state.activeDocKey, initialDoc.key);
+assert.ok(!getEl("quant-chart-readout").textContent.includes("Stale Patient A"));
+assert.ok(!getEl("heatmap-readout").textContent.includes("Stale Heatmap"));
+
+// 10. Terminology Matrix tab updates and clears search-hit-badge
+sandbox.window.__TEST__.state.mapTab = "vocabulary_matrix";
+sandbox.window.__TEST__.state.searchQuery = "LOINC";
+sandbox.window.__TEST__.renderMappingInspector();
+assert.strictEqual(getEl("search-hit-badge").classList.contains("hidden"), false);
+sandbox.window.__TEST__.state.searchQuery = "";
+sandbox.window.__TEST__.renderMappingInspector();
+assert.strictEqual(getEl("search-hit-badge").classList.contains("hidden"), true);
+
 console.log("NODE_JS_TESTS_OK");
 """
         with tempfile.TemporaryDirectory() as td:
@@ -947,7 +1143,14 @@ console.log("NODE_JS_TESTS_OK");
             with open(hpath, "w", encoding="utf-8") as f:
                 f.write(node_harness)
 
-            proc = subprocess.run(["node", hpath, bpath, epath], capture_output=True, text=True, timeout=15)
+            proc = subprocess.run(
+                ["node", hpath, bpath, epath],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+            )
             self.assertEqual(proc.returncode, 0, f"Node JS test failed:\nSTDOUT: {proc.stdout}\nSTDERR: {proc.stderr}")
             self.assertIn("NODE_JS_TESTS_OK", proc.stdout)
 
@@ -987,6 +1190,25 @@ class TestCLIAndScripts(unittest.TestCase):
             with open(os.path.join(csv_dir, "allergies.csv"), "r", encoding="utf-8") as f:
                 allergy_rows = list(csv.DictReader(f))
             self.assertTrue(any(r["Severity"] for r in allergy_rows))
+            with open(os.path.join(csv_dir, "lab_results.csv"), "r", encoding="utf-8") as f:
+                lab_rows = list(csv.DictReader(f))
+            self.assertEqual(lab_rows[0]["Reference Range"], "4.0 - 11.0 10*3/uL")
+            self.assertFalse(any("{" in r["Reference Range"] for r in lab_rows))
+
+            # --mapping-dashboard pointing at a directory fails cleanly with exit code 1
+            self.assertEqual(cli.main(["--mapping-dashboard", td]), 1)
+
+            # UTF-16 XML file decodes cleanly into HTML report (no replacement chars)
+            utf16_xml = os.path.join(td, "utf16_doc.xml")
+            with open(utf16_xml, "wb") as f:
+                f.write('<?xml version="1.0" encoding="UTF-16"?><ClinicalDocument><title>UTF16 Report</title></ClinicalDocument>'.encode("utf-16"))
+            utf16_html = os.path.join(td, "utf16_report.html")
+            with mock.patch.dict(os.environ, {"GTK_THEME": "Adwaita:light"}, clear=True):
+                self.assertEqual(cli.main([utf16_xml, "--html-report", utf16_html]), 0)
+            with open(utf16_html, "r", encoding="utf-8") as f:
+                report_content = f.read()
+            self.assertIn("UTF16 Report", report_content)
+            self.assertNotIn("\\ufffd", report_content)
 
     def test_cli_batch_exit_code_and_html_report_target(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1040,13 +1262,21 @@ class TestCLIAndScripts(unittest.TestCase):
             res_cp = validate_mod.validate_ccda_file(p)
             self.assertTrue(any("US Realm Header" in w for w in res_cp["warnings"]))
 
+            # Directory path must report file-not-found/directory error, not XML Parsing Error
+            res_dir = validate_mod.validate_ccda_file(td)
+            self.assertFalse(res_dir["valid"])
+            self.assertFalse(any("XML Parsing Error" in e for e in res_dir["errors"]))
+
     def test_generate_mapping_dashboard_snapshot_and_relpath(self):
+        import threading
+        import time
+        from urllib import error as urlerror, request as urlrequest
+
         gen_mod = _load_script_module("generate_mapping_dashboard", "generate_mapping_dashboard.py")
         with tempfile.TemporaryDirectory() as td:
-            open(os.path.join(td, "a.xml"), "w").close()
-            open(os.path.join(td, "b.ccda"), "w").close()
-            open(os.path.join(td, "c.CDA"), "w").close()
-            open(os.path.join(td, "ignore.txt"), "w").close()
+            for fn in ("a.xml", "b.ccda", "c.CDA", "ignore.txt"):
+                with open(os.path.join(td, fn), "w", encoding="utf-8"):
+                    pass
             snap = gen_mod.snapshot_mtimes(td)
             self.assertEqual(sorted(snap.keys()), ["a.xml", "b.ccda", "c.CDA"])
 
@@ -1058,6 +1288,46 @@ class TestCLIAndScripts(unittest.TestCase):
 
             with mock.patch("os.path.relpath", side_effect=ValueError("different drives")):
                 self.assertEqual(gen_mod._safe_relpath("D:\\out.html", "C:\\repo"), "D:\\out.html")
+
+            # serve_dashboard_sse honors stop_event and serves /dashboard.html?sse=off while rejecting /events-bad
+            stop_ev = threading.Event()
+            bound_port = []
+            orig_cls = gen_mod.ThreadingHTTPServer
+
+            class _CapturePortServer(orig_cls):
+                def __init__(self, addr, handler_cls):
+                    super().__init__((addr[0], 0), handler_cls)
+                    bound_port.append(self.server_address[1])
+
+            out_html = os.path.join(td, "served.html")
+            with mock.patch.object(gen_mod, "ThreadingHTTPServer", _CapturePortServer), mock.patch.dict(
+                os.environ, {"GTK_THEME": "Adwaita:light"}, clear=True
+            ):
+                t = threading.Thread(
+                    target=gen_mod.serve_dashboard_sse,
+                    args=(out_html,),
+                    kwargs={"host": "127.0.0.1", "port": 0, "stop_event": stop_ev},
+                    daemon=True,
+                )
+                t.start()
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while not bound_port and time.monotonic() < deadline:
+                        t.join(0.05)
+                    self.assertTrue(bound_port, "Server failed to bind")
+                    port = bound_port[0]
+                    no_proxy_opener = urlrequest.build_opener(urlrequest.ProxyHandler({}))
+                    with no_proxy_opener.open(f"http://127.0.0.1:{port}/dashboard.html?sse=off", timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        body = resp.read().decode("utf-8")
+                        self.assertIn("HL7 C-CDA to JSON Mapping Matrix", body)
+                    with self.assertRaises(urlerror.HTTPError) as http_ctx:
+                        no_proxy_opener.open(f"http://127.0.0.1:{port}/events-bad", timeout=5)
+                    self.assertEqual(http_ctx.exception.code, 404)
+                finally:
+                    stop_ev.set()
+                    t.join(timeout=3.0)
+                self.assertFalse(t.is_alive(), "serve_dashboard_sse did not exit when stop_event was set")
 
     def test_convert_all_samples_fail_closed(self):
         conv_mod = _load_script_module("convert_all_samples", "convert_all_samples.py")

@@ -13,9 +13,11 @@ import argparse
 import json
 import os
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Dict, NamedTuple, Optional
+from urllib.parse import urlsplit
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(PROJECT_ROOT, "src"))
@@ -36,8 +38,9 @@ class _DashboardState(NamedTuple):
 class _DashboardCache:
     """Thread-safe cache of rendered dashboard HTML and pre-encoded SSE payloads."""
 
-    def __init__(self, samples_dir: str, initial_state: _DashboardState):
+    def __init__(self, samples_dir: str, initial_state: _DashboardState, project_root: str = PROJECT_ROOT):
         self.samples_dir = samples_dir
+        self.project_root = project_root
         self._lock = threading.Lock()
         self._state = initial_state
 
@@ -45,7 +48,7 @@ class _DashboardCache:
         mtimes = snapshot_mtimes(self.samples_dir) if current_mtimes is None else current_mtimes
         with self._lock:
             if self._state.mtimes != mtimes:
-                self._state = _build_dashboard_state(mtimes)
+                self._state = _build_dashboard_state(mtimes, project_root=self.project_root)
             return self._state
 
 
@@ -65,11 +68,13 @@ class _DashboardSSEHandler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(state.html_bytes)
-        except OSError:
+        except (OSError, ValueError):
             return
 
     def _serve_sse_events(self) -> None:
         try:
+            if self.connection is not None:
+                self.connection.settimeout(10.0)
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-cache")
@@ -90,14 +95,15 @@ class _DashboardSSEHandler(BaseHTTPRequestHandler):
                     last_mtimes = state.mtimes
                     self.wfile.write(state.sse_bytes)
                 self.wfile.flush()
-        except OSError:
+        except (OSError, ValueError):
             return
 
     def do_GET(self) -> None:
-        if self.path in ("/", "/dashboard.html", "/index.html") or self.path.startswith("/?"):
+        req_path = urlsplit(self.path).path
+        if req_path in ("/", "/dashboard.html", "/index.html"):
             self._serve_html()
             return
-        if self.path.startswith("/events"):
+        if req_path == "/events":
             self._serve_sse_events()
             return
         self.send_error(404, "Not Found")
@@ -122,17 +128,25 @@ def snapshot_mtimes(samples_dir: str) -> Dict[str, float]:
 
 def _write_dashboard_bytes(output_file: str, html_bytes: bytes) -> str:
     out_abs = os.path.abspath(output_file)
-    out_dir = os.path.dirname(out_abs)
-    if out_dir:
-        os.makedirs(out_dir, exist_ok=True)
-    with open(out_abs, "wb") as f:
-        f.write(html_bytes)
+    out_dir = os.path.dirname(out_abs) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=out_dir, prefix=".dashboard_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(html_bytes)
+        os.replace(tmp_path, out_abs)
+    except Exception:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
     return _safe_relpath(out_abs, PROJECT_ROOT)
 
 
-def _build_dashboard_state(mtimes: Dict[str, float]) -> _DashboardState:
-    docs = collect_workspace_documents(PROJECT_ROOT)
-    html_bytes = generate_workspace_dashboard_html(PROJECT_ROOT, documents=docs).encode("utf-8")
+def _build_dashboard_state(mtimes: Dict[str, float], project_root: str = PROJECT_ROOT) -> _DashboardState:
+    docs = collect_workspace_documents(project_root)
+    html_bytes = generate_workspace_dashboard_html(project_root, documents=docs).encode("utf-8")
     docs_json = json.dumps({"documents": docs}, ensure_ascii=False)
     sse_bytes = f"data: {docs_json}\n\n".encode("utf-8")
     return _DashboardState(mtimes=mtimes, html_bytes=html_bytes, sse_bytes=sse_bytes)
@@ -154,9 +168,9 @@ def serve_dashboard_sse(
     samples_dir = os.path.join(PROJECT_ROOT, "samples")
     shutdown_flag = stop_event or threading.Event()
 
-    initial_state = _build_dashboard_state(snapshot_mtimes(samples_dir))
+    initial_state = _build_dashboard_state(snapshot_mtimes(samples_dir), project_root=PROJECT_ROOT)
     out_rel = _write_dashboard_bytes(output_file, initial_state.html_bytes)
-    cache = _DashboardCache(samples_dir, initial_state)
+    cache = _DashboardCache(samples_dir, initial_state, project_root=PROJECT_ROOT)
 
     class _BoundHandler(_DashboardSSEHandler):
         pass
@@ -165,10 +179,12 @@ def serve_dashboard_sse(
     _BoundHandler.shutdown_flag = shutdown_flag
 
     server = ThreadingHTTPServer((host, port), _BoundHandler)
+    server.timeout = 0.5
     print(f"Dashboard emitted to {out_rel}")
     print(f"Serving live SSE dashboard at http://{host}:{port}/dashboard.html")
     try:
-        server.serve_forever()
+        while not shutdown_flag.is_set():
+            server.handle_request()
     except KeyboardInterrupt:
         pass
     finally:

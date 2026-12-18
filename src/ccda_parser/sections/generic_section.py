@@ -39,6 +39,7 @@ def parse_generic_section(
         parse_generic_entry(child, ref_map)
         for entry_el in find_children(section_el, "entry")
         for child in entry_el
+        if isinstance(child.tag, str)
     ]
     base["entries"] = entries
     return base
@@ -50,6 +51,8 @@ def parse_generic_entry(elem: ET.Element, ref_map: Optional[Mapping[str, str]] =
     for rel in find_children(elem, "entryRelationship"):
         type_code = get_attr(rel, "typeCode")
         for rel_child in rel:
+            if not isinstance(rel_child.tag, str):
+                continue
             rel_entry = parse_generic_entry(rel_child, ref_map)
             rel_entry["relationship_type"] = type_code
             relationships.append(rel_entry)

@@ -80,10 +80,15 @@ def validate_ccda_file(xml_path: str) -> Dict[str, Any]:
     warnings: List[str] = []
     info: List[str] = []
 
+    if os.path.isdir(xml_path):
+        return {"valid": False, "errors": [f"File not found (path is a directory): {xml_path}"], "warnings": [], "info": []}
+
     try:
         root = parse_xml(xml_path, strip_ns=True, is_file=True)
     except (FileNotFoundError, IsADirectoryError):
         return {"valid": False, "errors": [f"File not found: {xml_path}"], "warnings": [], "info": []}
+    except OSError as e:
+        return {"valid": False, "errors": [f"File access error: {e}"], "warnings": [], "info": []}
     except Exception as e:
         return {"valid": False, "errors": [f"XML Parsing Error: {e}"], "warnings": [], "info": []}
 

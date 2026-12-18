@@ -21,7 +21,7 @@ from ccda_parser.parser import (
     parse_ccda,
     parse_ccda_file,
 )
-from ccda_parser.utils.xml_utils import CCDA_FILE_EXTENSIONS, safe_relpath
+from ccda_parser.utils.xml_utils import CCDA_FILE_EXTENSIONS, decode_xml_bytes, safe_relpath
 from ccda_parser.visualizer import generate_patient_dashboard_html, generate_workspace_dashboard_html
 
 
@@ -125,7 +125,7 @@ def _parse_input_file(
     with open(xml_path, "rb") as xf:
         raw_bytes = xf.read()
     data = parse_ccda(raw_bytes, **parse_kwargs)
-    return data, raw_bytes.decode("utf-8", errors="replace")
+    return data, decode_xml_bytes(raw_bytes)
 
 
 def _write_html_report(
@@ -153,9 +153,10 @@ def _process_directory(
     indent: Optional[int],
 ) -> int:
     xml_files = sorted(
-        os.path.join(input_dir, f)
+        full_path
         for f in os.listdir(input_dir)
         if f.lower().endswith(CCDA_FILE_EXTENSIONS)
+        and os.path.isfile(full_path := os.path.join(input_dir, f))
     )
     if not xml_files:
         print(f"No XML files found in directory: {input_dir}", file=sys.stderr)
@@ -252,14 +253,18 @@ def main(argv: Optional[List[str]] = None) -> int:
     }
 
     if args.mapping_dashboard:
-        out_dash = os.path.abspath(args.mapping_dashboard)
-        out_dir = os.path.dirname(out_dash)
-        if out_dir:
-            os.makedirs(out_dir, exist_ok=True)
-        html_out = generate_workspace_dashboard_html()
-        with open(out_dash, "w", encoding="utf-8") as f:
-            f.write(html_out)
-        print(f"[OK] C-CDA to JSON Mapping Matrix Dashboard generated at: {safe_relpath(out_dash, os.getcwd())}")
+        try:
+            out_dash = os.path.abspath(args.mapping_dashboard)
+            out_dir = os.path.dirname(out_dash)
+            if out_dir:
+                os.makedirs(out_dir, exist_ok=True)
+            html_out = generate_workspace_dashboard_html()
+            with open(out_dash, "w", encoding="utf-8") as f:
+                f.write(html_out)
+            print(f"[OK] C-CDA to JSON Mapping Matrix Dashboard generated at: {safe_relpath(out_dash, os.getcwd())}")
+        except OSError as e:
+            print(f"Error writing mapping dashboard: {e}", file=sys.stderr)
+            return 1
         if not input_path:
             return 0
 
@@ -307,13 +312,65 @@ def _write_csv(path: str, headers: Sequence[str], rows: Iterable[Sequence[Any]])
 
 def _coded_label(val: Any) -> str:
     if isinstance(val, dict):
-        return val.get("display_name") or val.get("code", "")
-    return str(val or "")
+        if val.get("display_name"):
+            return str(val["display_name"])
+        if val.get("code"):
+            return str(val["code"])
+        if val.get("value") is not None:
+            return str(val["value"])
+        if val.get("null_flavor"):
+            return str(val["null_flavor"])
+        return ""
+    return str(val) if val is not None else ""
+
+
+def _format_date_cell(val: Any) -> str:
+    if val is None:
+        return ""
+    if isinstance(val, dict):
+        for key in ("low", "center", "high"):
+            bound = val.get(key)
+            if isinstance(bound, str) and bound:
+                return bound
+        if val.get("null_flavor"):
+            return str(val["null_flavor"])
+        return ""
+    return str(val)
+
+
+def _format_reference_range_cell(ref_range: Any) -> str:
+    if ref_range is None:
+        return ""
+    if isinstance(ref_range, dict):
+        low_d = ref_range.get("low")
+        high_d = ref_range.get("high")
+        low_v = low_d.get("value") if isinstance(low_d, dict) else low_d
+        high_v = high_d.get("value") if isinstance(high_d, dict) else high_d
+        unit = (
+            (low_d.get("unit") if isinstance(low_d, dict) else None)
+            or (high_d.get("unit") if isinstance(high_d, dict) else None)
+            or ref_range.get("unit")
+            or ""
+        )
+        if low_v is not None and high_v is not None:
+            return f"{low_v} - {high_v} {unit}".strip()
+        if low_v is not None:
+            return f">= {low_v} {unit}".strip()
+        if high_v is not None:
+            return f"<= {high_v} {unit}".strip()
+        if ref_range.get("formatted"):
+            return str(ref_range["formatted"])
+        if ref_range.get("value") is not None:
+            return f"{ref_range['value']} {unit}".strip()
+        return _coded_label(ref_range)
+    return str(ref_range)
 
 
 def _extract_value_and_unit(val_obj: Any) -> Tuple[Any, str]:
     if isinstance(val_obj, dict):
-        return val_obj.get("value", ""), val_obj.get("unit", "")
+        if "value" in val_obj and val_obj["value"] is not None:
+            return val_obj["value"], str(val_obj.get("unit") or "")
+        return _coded_label(val_obj), str(val_obj.get("unit") or "")
     return (val_obj if val_obj is not None else ""), ""
 
 
@@ -323,8 +380,7 @@ def _format_allergy_row(entry: Dict[str, Any]) -> List[Any]:
     rx_list: List[str] = []
     rx_sevs: List[str] = []
     for rx in entry.get("reactions") or []:
-        r_val = rx.get("reaction") or {}
-        rx_name = r_val.get("display_name") if isinstance(r_val, dict) else str(r_val)
+        rx_name = _coded_label(rx.get("reaction"))
         if rx_name:
             rx_list.append(rx_name)
         r_sev_str = _coded_label(rx.get("severity"))
@@ -354,23 +410,28 @@ def _format_medication_row(entry: Dict[str, Any]) -> List[Any]:
         med.get("code_system_name", ""),
         entry.get("status", ""),
         (entry.get("dose") or {}).get("formatted", ""),
-        (entry.get("route") or {}).get("display_name", ""),
+        _coded_label(entry.get("route")),
         sched_str,
-        dr.get("low", "") if isinstance(dr, dict) else "",
-        dr.get("high", "") if isinstance(dr, dict) else "",
+        _format_date_cell(dr.get("low")) if isinstance(dr, dict) else "",
+        _format_date_cell(dr.get("high")) if isinstance(dr, dict) else "",
     ]
 
 
 def _format_problem_row(entry: Dict[str, Any]) -> List[Any]:
     prob = entry.get("problem") or {}
     eff_time = entry.get("effective_time")
+    age = entry.get("age_at_onset")
+    if isinstance(age, dict):
+        age_str = age.get("formatted") or (str(age["value"]) if age.get("value") is not None else "")
+    else:
+        age_str = str(age) if age is not None else ""
     return [
         prob.get("display_name") or prob.get("original_text", ""),
         prob.get("code", ""),
         prob.get("code_system_name", ""),
         entry.get("status", ""),
-        eff_time.get("low") if isinstance(eff_time, dict) else str(eff_time or ""),
-        (entry.get("age_at_onset") or {}).get("formatted", ""),
+        _format_date_cell(eff_time),
+        age_str,
     ]
 
 
@@ -382,8 +443,8 @@ def _format_vital_row(entry: Dict[str, Any]) -> List[Any]:
         vital_code.get("code", ""),
         val,
         unit,
-        (entry.get("interpretation") or {}).get("display_name", ""),
-        entry.get("date", ""),
+        _coded_label(entry.get("interpretation")),
+        _format_date_cell(entry.get("date")),
     ]
 
 
@@ -395,9 +456,9 @@ def _format_result_row(entry: Dict[str, Any]) -> List[Any]:
         test.get("code", ""),
         val,
         unit,
-        (entry.get("interpretation") or {}).get("display_name", ""),
-        entry.get("reference_range", ""),
-        entry.get("date", ""),
+        _coded_label(entry.get("interpretation")),
+        _format_reference_range_cell(entry.get("reference_range")),
+        _format_date_cell(entry.get("date")),
     ]
 
 
